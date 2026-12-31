@@ -1,0 +1,38 @@
+namespace noncetake.web
+
+/// Only trusted markup is literal; every caller supplied value is escaped by html.
+pub fn document(title: str, network: str, public_url: Option<str>, management: bool) -> str fails { html.Error } {
+    let connection = if public_url is .Some(url) {
+        html.strict"""
+<section id="connection" class="connection"><div><span class="eyebrow">CONNECT YOUR MINER</span><code id="stratum-url">$url</code></div><button type="button" id="copy-url" class="button subtle">Copy address</button></section>
+"""?
+    } else { html.Html.empty() }
+    let menu = if management {
+        html.strict"""
+<a href="/p2p-fast-peers">P2P peers</a>
+"""?
+    } else { html.Html.empty() }
+    let page = html.strict"""
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark"><meta name="description" content="Your self-hosted Bitcoin solo mining gateway.">
+<title>$title · NonceTake</title><link rel="stylesheet" href="/assets/dashboard.css"><script type="module" src="/assets/dashboard.mjs"></script></head>
+<body data-network="$network"><a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header"><a href="/" class="brand" aria-label="NonceTake home"><span class="brand-mark" aria-hidden="true">N</span><span>NonceTake<span class="brand-sub">BITCOIN GATEWAY</span></span></a>
+<nav aria-label="Main"><a href="/">Overview</a>$menu</nav><span class="connection-state" id="connection-state" role="status"><i aria-hidden="true"></i><span>Connecting</span></span></header>
+<main id="main" class="page"><nav id="breadcrumbs" class="breadcrumbs" aria-label="Breadcrumb"></nav>
+<section class="page-heading"><div><p class="eyebrow">YOUR NODE. YOUR BLOCK.</p><h1 id="page-title">Mining overview<span class="accent">.</span></h1><p id="page-description" class="muted">A clear view of your solo mining.</p></div><div class="refresh-group"><span id="last-updated" class="muted" aria-live="polite"></span><button id="refresh" class="button subtle" type="button">Refresh</button></div></section>
+<div id="notice" class="notice" role="status" hidden></div>
+<section class="metrics" aria-label="Mining summary"><article class="metric"><h2 id="primary-label">GATEWAY HASHRATE</h2><strong id="primary-value">—</strong><span id="primary-note" class="muted">Waiting for samples</span></article><article class="metric"><h2>CONNECTED MINERS</h2><strong id="miners-value">—</strong><span class="muted">Active sessions</span></article><article class="metric"><h2>BLOCK HEIGHT</h2><strong id="height-value">—</strong><span id="chain-value" class="muted">$network</span></article><article class="metric"><h2>NETWORK DIFFICULTY</h2><strong id="difficulty-value">—</strong><span id="network-rate" class="muted">—</span></article></section>
+$connection
+<section id="lookup" class="lookup"><div><h2>Find your miners</h2><p class="muted">Enter the Bitcoin address used as your miner username.</p></div><form id="address-form" action="/" method="get"><label for="address" class="sr-only">Bitcoin address</label><input id="address" name="address" autocomplete="off" spellcheck="false" maxlength="90" required placeholder="Your Bitcoin address"><button class="button" type="submit">View miners <span aria-hidden="true">↗</span></button></form></section>
+<section class="panel chart-panel"><div class="panel-heading"><div><p class="eyebrow">PERFORMANCE</p><h2>Hashrate over time</h2></div><span id="chart-caption" class="muted">10 minute samples · 24 hours</span></div><div id="hashrate-chart" class="chart"><p class="empty">Loading samples…</p></div></section>
+<div id="detail-panels"></div>
+<section id="devices-panel" class="panel"><div class="panel-heading"><div><p class="eyebrow">HARDWARE</p><h2>Online devices</h2></div><span id="devices-count" class="count">0</span></div><div class="table-scroll"><table><thead><tr><th>Device</th><th>Miners</th><th>Hashrate</th><th>Best difficulty</th></tr></thead><tbody id="devices"></tbody></table></div></section>
+<section id="scores-panel" class="panel"><div class="panel-heading"><div><p class="eyebrow">PERSONAL BESTS</p><h2>High scores</h2></div></div><div class="table-scroll"><table><thead><tr><th>Rank</th><th>Difficulty</th><th>Device</th><th>When</th></tr></thead><tbody id="scores"></tbody></table></div></section>
+<section id="blocks-panel" class="panel"><div class="panel-heading"><div><p class="eyebrow">REWARDS</p><h2>Found blocks</h2></div><span id="blocks-count" class="count">0</span></div><div class="table-scroll"><table><thead><tr><th>Height</th><th>Miner / worker</th><th>Reward</th><th>Status</th><th>Confirmations</th></tr></thead><tbody id="blocks"></tbody></table></div><div class="pagination"><label>Rows <select id="page-size"><option>10</option><option>25</option><option>50</option></select></label><span id="page-summary"></span><button id="page-prev" class="button subtle" type="button" aria-label="Previous page">←</button><button id="page-next" class="button subtle" type="button" aria-label="Next page">→</button></div></section>
+<noscript class="notice">Enable JavaScript for live statistics and peer management.</noscript>
+<footer><span>Solo mining. Direct block rewards.</span><span>$network</span></footer></main></body></html>
+"""?
+    html.Html.into_str(move page)
+}

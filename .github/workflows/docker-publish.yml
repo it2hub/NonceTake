@@ -1,0 +1,73 @@
+name: Build and publish Docker image
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the verified candidate image to GHCR
+        type: boolean
+        default: true
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Build and test the Blood-only image
+        run: |
+          mkdir -p artifacts/ci
+          NONCETAKE_IMAGE=noncetake:ci NONCETAKE_ENV_FILE=.env.example docker compose -f docker-compose.server.yml config --quiet
+          docker build --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag noncetake:ci . 2>&1 | tee artifacts/ci/build.log
+      - name: Test the runtime image over HTTP and Stratum
+        run: |
+          mkdir -p artifacts/ci
+          chmod 0777 artifacts/ci
+          docker run --rm --read-only --tmpfs /tmp:rw,nosuid,nodev,size=16m \
+            --volume "$PWD:/workspace:ro" --volume "$PWD/artifacts/ci:/evidence" \
+            --entrypoint python3 noncetake:ci /workspace/scripts/smoke-test.py \
+            --gateway /usr/local/bin/noncetake --cwd /app --output /evidence/smoke
+      - name: Verify the Linux executable against isolated Bitcoin Core
+        run: |
+          docker build --target blood-toolchain --tag noncetake:build .
+          docker run --rm --volume "$PWD/artifacts/ci:/evidence" \
+            noncetake:build sh /app/scripts/ci-core.sh /evidence/core-regtest
+      - name: Publish the verified image
+        if: inputs.publish
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tag="sha-${GITHUB_SHA:0:12}"
+          printf "%s" "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker tag noncetake:ci "$image:$tag"
+          docker push "$image:$tag"
+          digest=$(docker image inspect "$image:$tag" --format "{{index .RepoDigests 0}}")
+          mkdir -p artifacts/ci/deployment
+          printf "NONCETAKE_IMAGE=%s\n" "$digest" > artifacts/ci/deployment/deployment.env
+          cp docker-compose.server.yml .env.example docs/SERVER-TESTING.md artifacts/ci/deployment/
+          printf "Verified image %s\n" "$digest" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$GITHUB_REF_NAME" = "main" ]; then
+            docker tag noncetake:ci "$image:candidate"
+            docker push "$image:candidate"
+          fi
+          docker logout ghcr.io
+      - name: Upload verification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: noncetake-verification-${{ github.sha }}
+          path: |
+            artifacts/ci/deployment/
+            artifacts/ci/*.log
+            artifacts/ci/smoke/smoke-summary.json
+            artifacts/ci/smoke/*.log
+            artifacts/ci/core-regtest/blood-regtest-summary.json
+            artifacts/ci/core-regtest/*.log
+          retention-days: 14
+          include-hidden-files: true
+          if-no-files-found: warn

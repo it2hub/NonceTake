@@ -1,0 +1,196 @@
+namespace noncetake.bitcoin
+
+test "genesis header round trips and hashes in Bitcoin display order" {
+    let hex = "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a29ab5f49ffff001d1dac2b7c"
+    let wire = decode_hex(hex)?
+    let header = parse_header(wire)?
+    assert header.time == 1231006505
+    assert header.nonce == 2083236893
+    assert encode_hex(encode_header(header)) == hex
+    assert hash_to_display(hash256(wire)) == "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+    assert hash_meets(hash256(wire), compact_target(header.bits)?)
+}
+
+test "hex and hash order reject wrong lengths and round trip asymmetric bytes" {
+    assert (try decode_hex("0")).is_err()
+    assert (try decode_hex("gg")).is_err()
+    assert (try hash_from_display("00")).is_err()
+    let displayed = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let hash = hash_from_display(displayed)?
+    assert hash_to_display(hash) == displayed
+    assert hash_from_stratum(hash_to_stratum(hash))? == hash
+    assert hash_to_stratum(hash) == "1c1d1e1f18191a1b14151617101112130c0d0e0f08090a0b0405060700010203"
+    assert (try parse_header([])).is_err()
+}
+
+test "compact target refuses negative zero and overflowing targets" {
+    assert (try compact_target(0)).is_err()
+    assert (try compact_target(0x1d80ffff)).is_err()
+    assert (try compact_target(0x01000001)).is_err()
+    assert (try compact_target(0x23000001)).is_err()
+    let one = compact_target(0x01010000)?
+    assert one[0] == 1
+    assert target_compare(one, one) == 0
+    let maximum = compact_target(0x220000ff)?
+    assert maximum[31] == 255
+    assert target_compare(one, maximum) < 0
+    assert !hash_meets(maximum, one)
+}
+
+test "CompactSize encodes boundaries and rejects nonminimal truncated and oversized values" {
+    let values: Vec<u64> = [0, 1, 252, 253, 65535, 65536, 4294967295, 4294967296, std.u64.MAX]
+    for value in values {
+        let wire = write_compact(value)
+        let decoded = read_compact(wire, 0, std.u64.MAX)?
+        assert decoded.value == value
+        assert decoded.next == wire.len()
+    }
+    assert encode_hex(write_compact(253)) == "fdfd00"
+    assert (try read_compact([253, 1, 0], 0, std.u64.MAX)).is_err()
+    assert (try read_compact([254, 255, 255, 0, 0], 0, std.u64.MAX)).is_err()
+    assert (try read_compact([255, 0, 0], 0, std.u64.MAX)).is_err()
+    assert (try read_compact([10], 0, 9)).is_err()
+    assert (try read_compact([], std.u64.MAX, 9)).is_err()
+}
+
+test "ScriptNum and BIP34 use minimal integer and push encodings" {
+    assert encode_hex(script_num(0)) == ""
+    assert encode_hex(script_num(127)) == "7f"
+    assert encode_hex(script_num(128)) == "8000"
+    assert encode_hex(script_num(-1)) == "81"
+    assert encode_hex(script_num(-128)) == "8080"
+    assert encode_hex(script_num(std.i64.MIN)) == "000000000000008080"
+    assert encode_hex(bip34_height(0)?) == "00"
+    assert encode_hex(bip34_height(1)?) == "51"
+    assert encode_hex(bip34_height(16)?) == "60"
+    assert encode_hex(bip34_height(17)?) == "0111"
+    assert encode_hex(bip34_height(128)?) == "028000"
+    assert (try bip34_height(std.u64.MAX)).is_err()
+}
+
+test "Bitcoin Merkle roots duplicate odd leaves and branch reconstruction matches" {
+    let leaves: Vec<[u8; 32]> = [hash256(b"a"), hash256(b"b"), hash256(b"c")]
+    let root = merkle_root(leaves)?
+    for index in 0..3 {
+        assert merkle_from_branch(leaves[index], merkle_branch(leaves, index)?, index)? == root
+    }
+    assert merkle_root([leaves[0]])? == leaves[0]
+    assert (try merkle_root([])).is_err()
+    assert (try merkle_branch(leaves, 3)).is_err()
+    assert (try merkle_from_branch(leaves[0], [], 1)).is_err()
+    let other: Vec<[u8; 32]> = [leaves[1], leaves[2]]
+    assert merkle_from_branch(leaves[0], coinbase_branch(other)?, 0)? == root
+}
+
+priv fn legacy_fixture() -> Vec<u8> fails { Error } {
+    decode_hex("02000000010000000000000000000000000000000000000000000000000000000000000000ffffffff025151ffffffff0100f2052a01000000015100000000")?
+}
+
+priv fn witness_fixture() -> Vec<u8> fails { Error } {
+    decode_hex("020000000001010000000000000000000000000000000000000000000000000000000000000000ffffffff025151ffffffff0100f2052a0100000001510120000000000000000000000000000000000000000000000000000000000000000000000000")?
+}
+
+test "legacy transaction parses exact framing and independent txid" {
+    let bytes = legacy_fixture()?
+    let tx = parse_transaction(bytes)?
+    assert tx.is_coinbase
+    assert !tx.has_witness
+    assert tx.input_count == 1
+    assert tx.total_size == 63 && tx.base_size == 63 && tx.weight == 252
+    assert tx.outputs.len() == 1
+    assert tx.outputs[0].value == 5000000000
+    assert encode_hex(tx.outputs[0].script) == "51"
+    assert tx.txid == tx.wtxid
+    assert hash_to_display(tx.txid) == "4a74dde0b97a8704f2aed3db8fcf4f9dc4b52bf99478c2ccd21a6ccc3d8c327f"
+}
+
+test "SegWit transaction strips marker flag and witness only from txid" {
+    let tx = parse_transaction(witness_fixture()?)?
+    assert tx.has_witness
+    assert tx.total_size == 99 && tx.base_size == 63 && tx.weight == 288
+    assert hash_to_display(tx.txid) == "4a74dde0b97a8704f2aed3db8fcf4f9dc4b52bf99478c2ccd21a6ccc3d8c327f"
+    assert hash_to_display(tx.wtxid) == "0e4b92520dfc674f9a18c66122ae628e1147d517240ccda448d4c4d85da2fcd3"
+    assert tx.txid != tx.wtxid
+}
+
+test "transaction parser rejects every truncated prefix and trailing bytes" {
+    let legacy = legacy_fixture()?
+    let witness = witness_fixture()?
+    for n in 0..legacy.len() { assert (try parse_transaction(legacy[0..n])).is_err() }
+    for n in 0..witness.len() { assert (try parse_transaction(witness[0..n])).is_err() }
+    let extra = legacy.clone()
+    extra.push(0)
+    assert (try parse_transaction(extra)).is_err()
+    let bad = witness.clone()
+    bad[5] = 2
+    assert (try parse_transaction(bad)).is_err()
+    let negative = legacy.clone()
+    for i in 49..57 { negative[i] = 255 }
+    assert (try parse_transaction(negative)).is_err()
+}
+
+test "transaction parser rejects nonminimal counts and superfluous witness record" {
+    let legacy = legacy_fixture()?
+    let nonminimal: Vec<u8> = []
+    nonminimal.push_bytes(legacy[0..4])
+    nonminimal.push_bytes([253, 1, 0])
+    nonminimal.push_bytes(legacy[5..legacy.len()])
+    assert (try parse_transaction(nonminimal)).is_err()
+    let superfluous: Vec<u8> = []
+    superfluous.push_bytes(legacy[0..4])
+    superfluous.push_bytes([0, 1])
+    superfluous.push_bytes(legacy[4..legacy.len() - 4])
+    superfluous.push(0)
+    superfluous.push_bytes([0, 0, 0, 0])
+    assert (try parse_transaction(superfluous)).is_err()
+}
+
+test "Base58Check payout scripts match legacy and P2SH vectors" {
+    assert encode_hex(payout_script("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", "mainnet")?) == "76a91462e907b15cbf27d5425399ebf6f0fb50ebb88f1888ac"
+    assert encode_hex(payout_script("3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy", "mainnet")?) == "a914b472a266d0bd89c13706a4132ccfb16f7c3b9fcb87"
+    assert encode_hex(payout_script("1111111111111111111114oLvT2", "mainnet")?) == "76a914000000000000000000000000000000000000000088ac"
+    assert (try payout_script("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNb", "mainnet")).is_err()
+    assert (try payout_script("11A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", "mainnet")).is_err()
+    assert (try payout_script("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", "regtest")).is_err()
+}
+
+test "Bech32 and Bech32m payout scripts match BIP350 vectors" {
+    assert encode_hex(payout_script("BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4", "mainnet")?) == "0014751e76e8199196d454941c45d1b3a323f1433bd6"
+    assert encode_hex(payout_script("bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0", "mainnet")?) == "512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+    assert (try payout_script("bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqh2y7hd", "mainnet")).is_err()
+    assert (try payout_script("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kemeawh", "mainnet")).is_err()
+    assert (try payout_script("bc1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4", "mainnet")).is_err()
+    assert (try payout_script("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", "testnet")).is_err()
+    assert (try payout_script("", "mainnet")).is_err()
+}
+
+test "Taproot x-only admission matches established library boundary vectors" {
+    assert valid_xonly_key(decode_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")?)
+    assert valid_xonly_key(decode_hex("0000000000000000000000000000000000000000000000000000000000000001")?)
+    assert !valid_xonly_key([0u8; 32])
+    assert !valid_xonly_key(decode_hex("0000000000000000000000000000000000000000000000000000000000000005")?)
+    assert !valid_xonly_key(decode_hex("fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2e")?)
+    assert !valid_xonly_key(decode_hex("fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f")?)
+    assert !valid_xonly_key([255u8; 32])
+    assert !valid_xonly_key([])
+}
+
+test "Taproot x-only admission matches 32 independent established-library oracle cases" {
+    // Expected decisions captured from tiny-secp256k1.isXOnlyPoint over SHA256 labels.
+    let accepted = "00110111001001000110110110101001"
+    for i in 0..32 {
+        let key = std.crypto.sha256("solo-xonly-oracle-$i")
+        assert valid_xonly_key(key) == (accepted.byte(i) == 49)
+    }
+}
+
+test "payout scripts retain testnet regtest witness-v0 and future witness network boundaries" {
+    assert encode_hex(payout_script("mh5CE8Nbj38iND267s4XnvhSmhDW7yWc6Q", "testnet")?) == "76a914111111111111111111111111111111111111111188ac"
+    assert encode_hex(payout_script("mh5CE8Nbj38iND267s4XnvhSmhDW7yWc6Q", "regtest")?) == "76a914111111111111111111111111111111111111111188ac"
+    assert encode_hex(payout_script("bc1qyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3qrkjgc9", "mainnet")?) == "00202222222222222222222222222222222222222222222222222222222222222222"
+    assert encode_hex(payout_script("bcrt1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqc8gma6", "regtest")?) == "512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+    assert encode_hex(payout_script("bc1zqypqtwmvmw", "mainnet")?) == "52020102"
+    assert (try payout_script("mh5CE8Nbj38iND267s4XnvhSmhDW7yWc6Q", "mainnet")).is_err()
+    assert (try payout_script("bcrt1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqc8gma6", "testnet")).is_err()
+    assert (try payout_script("bc1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpqqenm", "mainnet")).is_err()
+}

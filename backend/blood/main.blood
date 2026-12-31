@@ -1,0 +1,15 @@
+namespace noncetake
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let settings = match try noncetake.settings.load() {
+            .Ok(value) => value,
+            .Err(_) => { std.sys.Stdio.eprintln("invalid gateway configuration"); return 1 },
+        }
+        match try noncetake.runtime.serve(settings) {
+            .Ok(()) => 0,
+            .Err(error) => { std.sys.Stdio.eprintln("gateway stopped: $error"); 1 },
+        }
+    }
+}

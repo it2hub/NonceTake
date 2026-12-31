@@ -1,0 +1,272 @@
+namespace noncetake.settings
+
+test "defaults preserve the existing solo gateway settings" {
+    let s = from_snapshot(config.Snapshot.new())?
+    assert s.network == "mainnet"
+    assert s.rpc_url == "http://127.0.0.1"
+    assert s.rpc_port == 8332
+    assert s.api_port == 3334 && s.stratum_port == 3333
+    assert s.rpc_timeout_ms == 10000 && s.longpoll_timeout_ms == 90000
+    assert s.failure_grace_ms == 30000 && s.p2p_fast_timeout_ms == 5000
+    assert s.extranonce1_bytes == 8 && s.extranonce2_bytes == 4
+    assert s.max_connections == 10000
+    assert s.stratum_public_url == "" && s.p2p_peer_uuid == ""
+    assert s.vardiff.initial == 16384.0 && s.vardiff.target_per_minute == 6.0
+}
+
+test "environment wins over dotenv and JSON including explicit empty values" {
+    let env = config.Snapshot.from_pairs([("NETWORK", "regtest"), ("BITCOIN_RPC_PASSWORD", "")], "env")
+    let s = from_sources(env, "NETWORK=testnet\nBITCOIN_RPC_USER=dotenv\n", .Some("{\"NETWORK\":\"mainnet\",\"BITCOIN_RPC_USER\":\"json\",\"BITCOIN_RPC_PASSWORD\":\"secret\",\"API_PORT\":4312}"))?
+    assert s.network == "regtest" && s.rpc_user == "dotenv"
+    assert s.rpc_password == "" && s.api_port == 4312
+}
+
+test "JSON supports BOM scalar values comments and last duplicate key" {
+    let s = from_sources(config.Snapshot.new(), "", .Some("\u{feff}{\"_comment\":{},\"API_PORT\":1,\"API_PORT\":3334,\"BITCOIN_RPC_USER\":true}"))?
+    assert s.api_port == 3334 && s.rpc_user == "true"
+}
+
+test "malformed JSON does not echo credentials" {
+    let result = try from_sources(config.Snapshot.new(), "", .Some("{\"BITCOIN_RPC_PASSWORD\":\"never-print\", BROKEN}"))
+    assert result is .Err(.InvalidJson)
+}
+
+test "JSON root must be an object" {
+    for text in ["[]", "null", "42", "true", "\"secret\""] {
+        assert (try from_sources(config.Snapshot.new(), "", .Some(text.clone()))) is .Err(.JsonObjectRequired)
+    }
+}
+
+test "invalid names and non scalar JSON settings are rejected before merge" {
+    assert (try from_sources(config.Snapshot.new(), "", .Some("{\"bad-name\":\"secret\"}"))) is .Err(.InvalidName)
+    for text in ["{\"API_PORT\":null}", "{\"API_PORT\":[]}", "{\"API_PORT\":{}}", "{\"API_PORT\":1e999}"] {
+        assert (try from_sources(config.Snapshot.new(), "", .Some(text.clone()))) is .Err(.InvalidScalar { .. })
+    }
+}
+
+test "ZMQ settings are explicitly unsupported" {
+    for key in ["BITCOIN_ZMQ_HASHBLOCK_URL", "BITCOIN_ZMQ_HOST"] {
+        let env = config.Snapshot.from_pairs([(key.clone(), "tcp://127.0.0.1:28332")], "env")
+        assert (try from_snapshot(env)) is .Err(.Unsupported { .. })
+    }
+    let s = from_sources(config.Snapshot.new(), "BITCOIN_ZMQ_HOST= \n", .None)?
+    assert s.network == "mainnet"
+}
+
+test "HTTPS RPC is refused without downgrading its URL" {
+    let env = config.Snapshot.from_pairs([("BITCOIN_RPC_URL", "https://example.com")], "env")
+    assert (try from_snapshot(env)) is .Err(.Unsupported { .. })
+}
+
+test "network aliases are normalized and unknown networks fail" {
+    let s = from_sources(config.Snapshot.new(), "NETWORK= BITCOIN \n", .None)?
+    assert s.network == "mainnet"
+    assert (try from_sources(config.Snapshot.new(), "NETWORK=signet\n", .None)) is .Err(.InvalidSetting { .. })
+}
+
+test "ports and extranonce widths reject empty zero negative fractional and overflow input" {
+    for value in ["", "0", "-1", "3333.5", "65536", "NaN", "Infinity"] {
+        let env = config.Snapshot.from_pairs([("STRATUM_PORT", value.clone())], "env")
+        assert (try from_snapshot(env)) is .Err(.InvalidSetting { .. })
+    }
+    for value in ["0", "9", "1.5", "NaN"] {
+        let env = config.Snapshot.from_pairs([("EXTRANONCE1_BYTES", value.clone())], "env")
+        assert (try from_snapshot(env)) is .Err(.InvalidSetting { .. })
+    }
+}
+
+test "timeouts accept their exact bounds and reject values outside them" {
+    let s = from_sources(config.Snapshot.new(), "BITCOIN_RPC_FAILURE_GRACE_MS=0\nBITCOIN_RPC_TIMEOUT=120000\nBITCOIN_LONGPOLL_TIMEOUT_MS=600000\nBITCOIN_P2P_FAST_JOB_TIMEOUT_MS=100\n", .None)?
+    assert s.failure_grace_ms == 0 && s.rpc_timeout_ms == 120000
+    assert s.longpoll_timeout_ms == 600000 && s.p2p_fast_timeout_ms == 100
+    assert (try from_sources(config.Snapshot.new(), "BITCOIN_RPC_TIMEOUT=999\n", .None)) is .Err(.InvalidSetting { .. })
+    assert (try from_sources(config.Snapshot.new(), "BITCOIN_P2P_FAST_JOB_TIMEOUT_MS=60001\n", .None)) is .Err(.InvalidSetting { .. })
+}
+
+test "singular peer and uppercase UUID aliases preserve empty overrides" {
+    let s = from_sources(config.Snapshot.new(), "BITCOIN_P2P_FAST_PEER=\nBITCOIN_P2P_FAST_PEERS=example.com:8333\nP2P_FAST_PEER_UUID=\np2p_fast_peer_uuid=efad6b41-fdb6-488f-9f3f-a96f111f9342\n", .None)?
+    assert s.p2p_fast_peer == "" && s.p2p_peer_uuid == ""
+}
+
+test "UUID supported representations normalize to one private entry" {
+    for uuid in ["EFAD6B41-FDB6-488F-9F3F-A96F111F9342", "efad6b41fdb6488f9f3fa96f111f9342", "{efad6b41-fdb6-488f-9f3f-a96f111f9342}", "(efad6b41-fdb6-488f-9f3f-a96f111f9342)", "{0xefad6b41,0xfdb6,0x488f,{0x9f,0x3f,0xa9,0x6f,0x11,0x1f,0x93,0x42}}"] {
+        let env = config.Snapshot.from_pairs([("P2P_FAST_PEER_UUID", uuid.clone())], "env")
+        let s = from_snapshot(env)?
+        assert s.p2p_peer_uuid == "efad6b41-fdb6-488f-9f3f-a96f111f9342"
+    }
+}
+
+test "invalid private UUID and comma separated fixed peers fail" {
+    assert (try from_sources(config.Snapshot.new(), "P2P_FAST_PEER_UUID=secret\n", .None)) is .Err(.InvalidSetting { .. })
+    assert (try from_sources(config.Snapshot.new(), "BITCOIN_P2P_FAST_PEER=one:8333,two:8333\n", .None)) is .Err(.InvalidSetting { .. })
+}
+
+test "log level is case insensitive and invalid levels fail" {
+    let s = from_sources(config.Snapshot.new(), "LOG_LEVEL=DeBuG\n", .None)?
+    assert s.log_level == "debug"
+    assert (try from_sources(config.Snapshot.new(), "LOG_LEVEL=trace\n", .None)) is .Err(.InvalidSetting { .. })
+}
+
+test "public Stratum hint remains explicit and independent from listen address" {
+    let s = from_sources(config.Snapshot.new(), "STRATUM_HOST=0.0.0.0\nSTRATUM_PUBLIC_URL= stratum+tcp://mine.example.com:4333 \n", .None)?
+    assert s.stratum_public_url == "stratum+tcp://mine.example.com:4333"
+    let hidden = from_sources(config.Snapshot.new(), "STRATUM_HOST=example.com\nSTRATUM_PUBLIC_URL= \n", .None)?
+    assert hidden.stratum_public_url == ""
+}
+
+test "VarDiff preserves bounded options and finite positive initial settings" {
+    let s = from_sources(config.Snapshot.new(), "DIFFICULTY_MIN=1\nDIFFICULTY_MAX=10\nDIFFICULTY_DEFAULT=100\nDIFFICULTY_MAX_STEP_UP=0.5\nDIFFICULTY_MAX_STEP_DOWN=2\n", .None)?
+    assert s.vardiff.minimum == 1.0 && s.vardiff.maximum == 10.0
+    assert s.vardiff.initial == 10.0 && s.vardiff.max_step_up == 1.1
+    assert s.vardiff.max_step_down == 0.95
+    assert (try from_sources(config.Snapshot.new(), "DIFFICULTY_DEFAULT=NaN\n", .None)) is .Err(.InvalidSetting { .. })
+}
+
+test "test_load_when_env_and_files_overlap_returns_environment_then_dotenv_then_json" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.write_text(".env", "NETWORK=testnet\nBITCOIN_RPC_USER=dotenv\nSOLO_POOL_CONFIG=/noncetake.json\n")?
+        std.sys.write_text("/noncetake.json", "{\"NETWORK\":\"mainnet\",\"BITCOIN_RPC_USER\":\"json\",\"BITCOIN_RPC_PASSWORD\":\"secret\",\"API_PORT\":4312}")?
+        std.sys.Env.Test.set("NETWORK", "regtest")
+        std.sys.Env.Test.set("BITCOIN_RPC_PASSWORD", "")
+        let s = load()?
+        assert s.network == "regtest" && s.rpc_user == "dotenv"
+        assert s.rpc_password == "" && s.api_port == 4312
+    }
+}
+
+test "test_load_when_noncetake_config_overrides_legacy_config_returns_new_repository_settings" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.write_text("/legacy.json", "{\"NETWORK\":\"testnet\"}")?
+        std.sys.write_text("/noncetake.json", "{\"NETWORK\":\"regtest\"}")?
+        std.sys.Env.Test.set("SOLO_POOL_CONFIG", "/legacy.json")
+        std.sys.Env.Test.set("NONCETAKE_CONFIG", "/noncetake.json")
+        let settings = load()?
+        assert settings.network == "regtest"
+    }
+}
+
+test "test_load_when_legacy_zmq_host_is_set_returns_unsupported" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("BITCOIN_ZMQ_HOST", "tcp://localhost:28332")
+        assert (try load()) is .Err(.Unsupported { key: "BITCOIN_ZMQ_HOST" })
+    }
+}
+
+test "test_load_when_dotenv_path_is_custom_returns_custom_credentials" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.write_text(".env", "BITCOIN_RPC_USER=default-file\n")?
+        std.sys.write_text("/custom.env", "BITCOIN_RPC_USER=custom-file\nAPI_PORT=4444\n")?
+        std.sys.Env.Test.set("DOTENV_CONFIG_PATH", "/custom.env")
+        let s = load()?
+        assert s.rpc_user == "custom-file" && s.api_port == 4444
+    }
+}
+
+test "test_load_when_config_read_fails_returns_secret_safe_error" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("SOLO_POOL_CONFIG", "/credential-secret.json")
+        let assert .Err(err) = try load()
+        assert err is .ReadConfig
+        assert !std.text.show(err).contains("credential-secret")
+    }
+}
+
+test "test_load_when_config_utf8_is_invalid_returns_read_error" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.write("/bad.json", [0xffu8])?
+        std.sys.Env.Test.set("SOLO_POOL_CONFIG", "/bad.json")
+        assert (try load()) is .Err(.ReadConfig)
+    }
+}
+
+test "test_load_when_dotenv_has_invalid_utf8_returns_dotenv_error" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.write(".env", [0xffu8])?
+        assert (try load()) is .Err(.InvalidDotenv)
+    }
+}
+
+test "test_paths_when_explicitly_empty_return_database_defaults" {
+    let s = from_sources(config.Snapshot.new(), "DATABASE_PATH=\nP2P_FAST_DATA_DIR=\nBLOCK_SUBMIT_DATA_DIR=\n", .None)?
+    assert s.database_path == "./DB/noncetake.sqlite"
+    assert s.p2p_data_dir == "./DB" && s.block_submit_data_dir == "./DB"
+}
+
+test "test_submit_timers_when_configured_return_values_and_reject_out_of_range" {
+    let s = from_sources(config.Snapshot.new(), "BLOCK_SUBMIT_RETRY_DELAY_MS=1\nBLOCK_SUBMIT_SHUTDOWN_TIMEOUT_MS=120000\n", .None)?
+    assert s.block_submit_retry_delay_ms == 1 && s.block_submit_shutdown_timeout_ms == 120000
+    let defaults = from_snapshot(config.Snapshot.new())?
+    assert defaults.block_submit_retry_delay_ms == 1000 && defaults.block_submit_shutdown_timeout_ms == 20000
+    assert (try from_sources(config.Snapshot.new(), "BLOCK_SUBMIT_RETRY_DELAY_MS=60001\n", .None)) is .Err(.InvalidSetting { .. })
+    assert (try from_sources(config.Snapshot.new(), "BLOCK_SUBMIT_SHUTDOWN_TIMEOUT_MS=0\n", .None)) is .Err(.InvalidSetting { .. })
+}
+
+test "test_gbt_interval_when_at_bounds_returns_values_and_rejects_outside" {
+    assert from_sources(config.Snapshot.new(), "BITCOIN_GBT_EVENT_MIN_INTERVAL_MS=25\n", .None)?.gbt_event_min_interval_ms == 25
+    assert from_sources(config.Snapshot.new(), "BITCOIN_GBT_EVENT_MIN_INTERVAL_MS=10000\n", .None)?.gbt_event_min_interval_ms == 10000
+    assert (try from_sources(config.Snapshot.new(), "BITCOIN_GBT_EVENT_MIN_INTERVAL_MS=24\n", .None)) is .Err(.InvalidSetting { .. })
+    assert (try from_sources(config.Snapshot.new(), "BITCOIN_GBT_EVENT_MIN_INTERVAL_MS=10001\n", .None)) is .Err(.InvalidSetting { .. })
+}
+
+test "test_json_when_duplicate_overwrites_invalid_value_uses_last_member" {
+    let s = from_sources(config.Snapshot.new(), "", .Some("{\"API_PORT\":null,\"API_PORT\":3334,\"BITCOIN_RPC_USER\":-0}"))?
+    assert s.api_port == 3334 && s.rpc_user == "0"
+}
+
+test "test_uuid_when_components_are_padded_or_overflowed_normalizes_or_rejects" {
+    let s = from_sources(config.Snapshot.new(), "P2P_FAST_PEER_UUID={ 0x+0000efad6b41, 0xfdb6, 0x488f, {0x009f,0x3f,0xa9,0x6f,0x11,0x1f,0x93,0x42} }\n", .None)?
+    assert s.p2p_peer_uuid == "efad6b41-fdb6-488f-9f3f-a96f111f9342"
+    assert (try from_sources(config.Snapshot.new(), "P2P_FAST_PEER_UUID={0x100000000,0x2,0x3,{0x4,0x5,0x6,0x7,0x8,0x9,0xa,0xb}}\n", .None)) is .Err(.InvalidSetting { .. })
+}
+
+test "test_json_numeric_credentials_when_finite_use_javascript_string_semantics" {
+    let inputs: Vec<(str, str)> = [
+        ("123", "123"),
+        ("-0", "0"),
+        ("1e-7", "1e-7"),
+        ("1e-6", "0.000001"),
+        ("1e20", "100000000000000000000"),
+        ("1e21", "1e+21"),
+        ("9007199254740993", "9007199254740992"),
+        ("-123.45", "-123.45"),
+        ("5e-324", "5e-324"),
+        ("1.7976931348623157e308", "1.7976931348623157e+308"),
+        ("2.2250738585072014e-308", "2.2250738585072014e-308"),
+        ("0.0000009999999999999999", "0.000001"),
+        ("0.0000009999999999999998", "9.999999999999997e-7"),
+        ("0.0000010000000000000001", "0.0000010000000000000002"),
+        ("1000000000000000100", "1000000000000000100"),
+    ]
+    for pair in inputs {
+        let json = "{\"BITCOIN_RPC_PASSWORD\":${pair.0}}"
+        let s = from_sources(config.Snapshot.new(), "", .Some(move json))?
+        assert s.rpc_password == pair.1
+    }
+}
+
+test "test_empty_optional_settings_when_legacy_defaults_apply_return_defaults" {
+    let s = from_sources(config.Snapshot.new(), "API_HOST=\nSTRATUM_HOST=\nNETWORK=\nLOG_LEVEL=   \nBITCOIN_RPC_URL=\nPOOL_IDENTIFIER=\n", .None)?
+    assert s.api_host == "127.0.0.1" && s.stratum_host == "0.0.0.0"
+    assert s.network == "mainnet" && s.log_level == "info"
+    assert s.rpc_url == "http://127.0.0.1" && s.pool_identifier == "NonceTake"
+}
+
+test "test_uuid_when_x_format_contains_unicode_whitespace_returns_canonical_uuid" {
+    let s = from_sources(config.Snapshot.new(), "P2P_FAST_PEER_UUID={\u{a0}0x1,0x2,0x3,{0x4,0x5,0x6,0x7,0x8,0x9,0xa,0xb}}\n", .None)?
+    assert s.p2p_peer_uuid == "00000001-0002-0003-0405-060708090a0b"
+}
+
+test "test_data_directory_when_database_path_has_native_separators_uses_its_parent" {
+    let path = if std.os.target() is .Windows { "C:\\solo\\gateway.sqlite" } else { "/solo/gateway.sqlite" }
+    let expected = if std.os.target() is .Windows { "C:\\solo" } else { "/solo" }
+    let s = from_snapshot(config.Snapshot.from_pairs([("DATABASE_PATH", path)], "env"))?
+    assert s.p2p_data_dir == expected && s.block_submit_data_dir == expected
+}
+
+test "test_optional_timers_when_explicitly_empty_return_legacy_defaults" {
+    let s = from_sources(config.Snapshot.new(), "BITCOIN_RPC_TIMEOUT=\nBITCOIN_LONGPOLL_TIMEOUT_MS=\nBITCOIN_RPC_FAILURE_GRACE_MS=\nBITCOIN_GBT_EVENT_MIN_INTERVAL_MS=\nBLOCK_SUBMIT_RETRY_DELAY_MS=\nBLOCK_SUBMIT_SHUTDOWN_TIMEOUT_MS=\nBITCOIN_P2P_FAST_JOB_TIMEOUT_MS=\nBITCOIN_RPC_PORT=\nSTRATUM_MAX_CONNECTIONS=\n", .None)?
+    assert s.rpc_timeout_ms == 10000 && s.longpoll_timeout_ms == 90000 && s.failure_grace_ms == 30000
+    assert s.gbt_event_min_interval_ms == 250 && s.p2p_fast_timeout_ms == 5000
+    assert s.block_submit_retry_delay_ms == 1000 && s.block_submit_shutdown_timeout_ms == 20000
+    assert s.rpc_port == 8332 && s.max_connections == 10000
+}

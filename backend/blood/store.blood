@@ -1,0 +1,175 @@
+namespace noncetake.store
+
+@derive(Copy, Eq, Show)
+pub enum Error { InvalidInput, ForeignDatabase, SchemaVersion, InconsistentRecord, Database, Io, Limit }
+
+@derive(std.Json)
+pub struct Block { pub hash: str, pub worker: str, pub height: u64, pub value: u64, pub accepted: bool, pub utc: str }
+
+@derive(std.Json)
+pub struct Snapshot {
+    pub blocks: Vec<Block>
+    pub accepted: u64
+    pub rejected: u64
+    pub round_shares: u64
+    pub reset_epoch: u64
+}
+
+priv const MAGIC: str = "solo-blood-windows-v1"
+
+/// Never open or migrate the configured Node database: Blood owns this separate sibling.
+pub fn storage_path(configured_path: str) -> str {
+    let out = configured_path.clone()
+    out.push(".blood.sqlite")
+    out
+}
+
+priv fn valid_path(base: str) fails { Error } {
+    if base.is_empty() || base.len() > 32000 || base.contains("\u{0}") { fail .InvalidInput }
+}
+
+priv fn sql(mut db: bsqlite.Database, statement: str) needs { std.sys.Fs } fails { Error } {
+    let _ = db.exec(statement) catch { _ => fail .Database }
+}
+
+priv fn integer(value: bsqlite.OwnedVal) -> u64 fails { Error } {
+    let .Int(n) = value else { fail .ForeignDatabase }
+    if n < 0 { fail .ForeignDatabase }
+    n.to_u64()
+}
+
+priv fn string(value: bsqlite.OwnedVal) -> str fails { Error } {
+    let .Text(bytes) = value else { fail .ForeignDatabase }
+    std.text.from_utf8(bytes) catch { _ => fail .ForeignDatabase }
+}
+
+priv fn query(mut db: bsqlite.Database, statement: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
+    db.query(statement) catch { _ => fail .Database }
+}
+
+priv fn scalar(mut db: bsqlite.Database, statement: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut db, statement)?
+    if rows.len() != 1 || rows.rows[0].vals.len() != 1 { fail .ForeignDatabase }
+    integer(rows.rows[0].vals[0])?
+}
+
+priv fn verify(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    let tables = query(mut db, "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?
+    if tables.len() != 3 { fail .ForeignDatabase }
+    let expected: [str; 3] = ["blood_gateway_blocks", "blood_gateway_meta", "blood_gateway_stats"]
+    for i in 0..3 {
+        if tables.rows[i].vals.len() != 1 || string(tables.rows[i].vals[0])? != expected[i] { fail .ForeignDatabase }
+    }
+    let marker = query(mut db, "SELECT magic, version FROM blood_gateway_meta")?
+    if marker.len() != 1 || marker.rows[0].vals.len() != 2 || string(marker.rows[0].vals[0])? != MAGIC { fail .ForeignDatabase }
+    if integer(marker.rows[0].vals[1])? != 1 { fail .SchemaVersion }
+    let stats = query(mut db, "SELECT id, accepted, rejected, round_shares, reset_epoch FROM blood_gateway_stats")?
+    if stats.len() != 1 || stats.rows[0].vals.len() != 5 || integer(stats.rows[0].vals[0])? != 1 { fail .ForeignDatabase }
+    for i in 1..5 { let _ = integer(stats.rows[0].vals[i])? }
+}
+
+priv fn configure(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    sql(mut db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON")?
+    let mode = query(mut db, "PRAGMA journal_mode")?
+    if mode.len() != 1 || mode.rows[0].vals.len() != 1 || string(mode.rows[0].vals[0])? != "wal" ||
+        scalar(mut db, "PRAGMA synchronous")? != 2 || scalar(mut db, "PRAGMA fullfsync")? != 1 { fail .Database }
+}
+
+priv fn writer(base: str) -> bsqlite.Database needs { std.sys.Fs } fails { Error } {
+    valid_path(base)?
+    let db = bsqlite.Database.open_rw(storage_path(base)) catch { _ => fail .Database }
+    try { verify(mut db)?; configure(mut db)? } catch {
+        error => { bsqlite.Database.close(move db); fail error },
+    }
+    move db
+}
+
+/// Initialization is explicit and rejects foreign or partial schemas instead of clearing them.
+pub fn initialize(configured_path: str) needs { std.sys.Fs } fails { Error } {
+    valid_path(configured_path)?
+    let path = storage_path(configured_path)
+    let exists = std.sys.Fs.exists(path) catch { _ => fail .Io }
+    if exists {
+        let reader = bsqlite.Database.open(path) catch { _ => fail .ForeignDatabase }
+        let result = try verify(mut reader)
+        bsqlite.Database.close(move reader)
+        match result { .Err(error) => fail error, .Ok(()) => {} }
+        let db = writer(configured_path)?
+        bsqlite.Database.close(move db)
+        return
+    }
+    let flavor: std.path.PathFlavor = if std.os.target() is .Windows { .Windows } else { .Posix }
+    let parent = std.path.parent_in(flavor, path) catch { std.NotFound {} => "." }
+    std.sys.Fs.make_dir_all(parent) catch { _ => fail .Io }
+    let db = bsqlite.Database.open_rw(path) catch { _ => fail .Database }
+    defer bsqlite.Database.close(move db)
+    if scalar(mut db, "SELECT count(*) FROM sqlite_schema")? != 0 { fail .ForeignDatabase }
+    configure(mut db)?
+    sql(mut db, "BEGIN IMMEDIATE")?
+    sql(mut db, "CREATE TABLE blood_gateway_meta(magic TEXT NOT NULL, version INTEGER NOT NULL); CREATE TABLE blood_gateway_blocks(hash TEXT PRIMARY KEY, worker TEXT NOT NULL, height INTEGER NOT NULL, value INTEGER NOT NULL, accepted INTEGER NOT NULL, utc TEXT NOT NULL); CREATE TABLE blood_gateway_stats(id INTEGER PRIMARY KEY, accepted INTEGER NOT NULL, rejected INTEGER NOT NULL, round_shares INTEGER NOT NULL, reset_epoch INTEGER NOT NULL)")?
+    let params: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(MAGIC)), .Int(1)]
+    let _ = db.exec_params("INSERT INTO blood_gateway_meta VALUES(?1,?2)", params.view_of()) catch { _ => fail .Database }
+    sql(mut db, "INSERT INTO blood_gateway_stats VALUES(1,0,0,0,0); COMMIT")?
+    verify(mut db)?
+}
+
+priv fn checked_input(hash: str, worker: str, height: u64, value: u64, utc: str) -> str fails { Error } {
+    if hash.len() != 64 || worker.is_empty() || worker.len() > 1024 || worker.contains("\u{0}") ||
+        height == 0 || height > 0x7fffffff || value > 2100000000000000 || utc.len() > 40 || !utc.ends_with("Z") { fail .InvalidInput }
+    let decoded = std.enc.hex_decode_vec(hash) catch { _ => fail .InvalidInput }
+    if decoded.len() != 32 { fail .InvalidInput }
+    let _ = std.time.parse_rfc3339(utc) catch { _ => fail .InvalidInput }
+    std.text.ascii_lower_str(hash)
+}
+
+/// True means this transaction owns the first record for the hash. Retry uncertain commits by hash.
+pub fn record_block(configured_path: str, hash: str, worker: str, height: u64, value: u64, accepted: bool, utc: str) -> bool
+    needs { std.sys.Fs } fails { Error } {
+    let canonical = checked_input(hash, worker, height, value, utc)?
+    let db = writer(configured_path)?
+    defer bsqlite.Database.close(move db)
+    sql(mut db, "BEGIN IMMEDIATE")?
+    let params: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(canonical)), .Text(std.bytes.of_str(worker)),
+        .Int(height.to_i64()), .Int(value.to_i64()), .Int(if accepted { 1 } else { 0 }), .Text(std.bytes.of_str(utc))]
+    let inserted = db.exec_params("INSERT OR IGNORE INTO blood_gateway_blocks(hash,worker,height,value,accepted,utc) VALUES(?1,?2,?3,?4,?5,?6)", params.view_of()) catch { _ => fail .Database }
+    if inserted != 0 && inserted != 1 { fail .Database }
+    if inserted == 1 {
+        let stats = query(mut db, "SELECT accepted,rejected,reset_epoch FROM blood_gateway_stats WHERE id=1")?
+        if stats.len() != 1 || stats.rows[0].vals.len() != 3 { fail .ForeignDatabase }
+        for i in 0..3 { if integer(stats.rows[0].vals[i])? >= std.i64.MAX.to_u64() { fail .Limit } }
+        if accepted {
+            sql(mut db, "UPDATE blood_gateway_stats SET accepted=accepted+1,round_shares=0,reset_epoch=reset_epoch+1 WHERE id=1")?
+        } else { sql(mut db, "UPDATE blood_gateway_stats SET rejected=rejected+1 WHERE id=1")? }
+    } else {
+        let key: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(canonical))]
+        let existing = db.query_params("SELECT worker,height,value,accepted FROM blood_gateway_blocks WHERE hash=?1", key.view_of()) catch { _ => fail .Database }
+        if existing.len() != 1 || existing.rows[0].vals.len() != 4 || string(existing.rows[0].vals[0])? != worker ||
+            integer(existing.rows[0].vals[1])? != height || integer(existing.rows[0].vals[2])? != value ||
+            integer(existing.rows[0].vals[3])? != if accepted { 1 } else { 0 } { fail .InconsistentRecord }
+    }
+    sql(mut db, "COMMIT")?
+    inserted == 1
+}
+
+/// Short reader: serialize with the Windows writer owner or serve a cached snapshot.
+pub fn snapshot(configured_path: str) -> Snapshot needs { std.sys.Fs } fails { Error } {
+    valid_path(configured_path)?
+    let db = bsqlite.Database.open(storage_path(configured_path)) catch { _ => fail .Database }
+    defer bsqlite.Database.close(move db)
+    verify(mut db)?
+    sql(mut db, "BEGIN")?
+    let stats = query(mut db, "SELECT accepted,rejected,round_shares,reset_epoch FROM blood_gateway_stats WHERE id=1")?
+    if stats.len() != 1 || stats.rows[0].vals.len() != 4 { fail .ForeignDatabase }
+    let rows = query(mut db, "SELECT hash,worker,height,value,accepted,utc FROM blood_gateway_blocks ORDER BY height DESC,hash LIMIT 100")?
+    let blocks: Vec<Block> = []
+    for row in rows.rows {
+        if row.vals.len() != 6 { fail .ForeignDatabase }
+        let accepted = integer(row.vals[4])?
+        if accepted > 1 { fail .ForeignDatabase }
+        blocks.push(Block { hash: string(row.vals[0])?, worker: string(row.vals[1])?, height: integer(row.vals[2])?,
+            value: integer(row.vals[3])?, accepted: accepted == 1, utc: string(row.vals[5])? })
+    }
+    sql(mut db, "COMMIT")?
+    Snapshot { blocks, accepted: integer(stats.rows[0].vals[0])?, rejected: integer(stats.rows[0].vals[1])?,
+        round_shares: integer(stats.rows[0].vals[2])?, reset_epoch: integer(stats.rows[0].vals[3])? }
+}

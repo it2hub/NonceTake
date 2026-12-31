@@ -1,0 +1,43 @@
+namespace noncetake.peer
+
+priv fn settings(endpoint: str) -> noncetake.settings.Settings fails { noncetake.settings.Error } {
+    let pairs: Vec<(str, str)> = [("NETWORK", "regtest"), ("BITCOIN_P2P_FAST_PEER", endpoint.clone())]
+    noncetake.settings.from_snapshot(config.Snapshot.from_pairs(move pairs, "peer-test"))?
+}
+
+test "Peer handshake requires version before verack and preserves fragmented frames" {
+    let peer = Peer.new(settings("127.0.0.1:18444")?)?
+    let wire = noncetake.p2p.encode_message(0xdab5bffa, "version", noncetake.p2p.encode_version(101, 1700000000, 9, [0u8; 16], 18444)?)?
+    for byte in wire { assert !peer.receive([byte])? }
+    assert !peer.handshake
+    assert !peer.receive(noncetake.p2p.encode_message(0xdab5bffa, "verack", [])?)?
+    assert peer.handshake
+    assert (try peer.receive(noncetake.p2p.encode_message(0xdab5bffa, "verack", [])?)).is_err()
+}
+
+test "Peer rejects invalid endpoints early and permits explicitly disabled P2P" {
+    assert Peer.new(settings("")?)?.address.is_none()
+    for address in ["127.0.0.1:0", "bad:18444", "127.0.0.1"] {
+        assert (try Peer.new(settings(address)?)).is_err()
+    }
+}
+
+test "Peer rejects oversized batches wrong network and prehandshake block hints" {
+    let peer = Peer.new(settings("127.0.0.1:18444")?)?
+    let verack = noncetake.p2p.encode_message(0xdab5bffa, "verack", [])?
+    assert (try peer.receive(verack)).is_err()
+    let wrong = Peer.new(settings("127.0.0.1:18444")?)?
+    assert (try wrong.receive(noncetake.p2p.encode_message(0xd9b4bef9, "ping", noncetake.p2p.encode_nonce(1))?)).is_err()
+    let large = Peer.new(settings("127.0.0.1:18444")?)?
+    assert (try large.receive(Vec.filled<u8>(32769, 0))).is_err()
+}
+
+test "Peer version advertises no block serving capabilities" {
+    let peer = Peer.new(settings("127.0.0.1:18444")?)?
+    let version = peer.version_payload(101, 1700000000, 1)?
+    let decoder = noncetake.p2p.Decoder.new(0xdab5bffa)
+    let events = decoder.feed(noncetake.p2p.encode_message(0xdab5bffa, "version", version)?)?
+    assert events.len() == 1
+    let .Version { info } = events[0] else { assert false; return }
+    assert info.services == 0
+}

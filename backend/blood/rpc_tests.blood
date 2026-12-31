@@ -1,0 +1,91 @@
+namespace noncetake.rpc
+
+priv fn request_auth(settings: noncetake.settings.Settings) -> Option<str>
+    needs { std.sys.Fs, http.Client, http.ClientStubCtrl } fails { Error, std.json.Bad } {
+    let _ = call(settings, "getblockcount", std.json.Value.parse("[]")?)?
+    let requests = http.ClientStubCtrl.requests()
+    requests[requests.len() - 1].headers.get("Authorization")
+}
+
+test "RPC decoder returns the result for a matching successful response" {
+    let result = decode_response(200, r#"{"id":1,"result":{"ok":true},"error":null}"#)?
+    assert result.get("ok")?.as_bool() == .Some(true)
+}
+
+test "RPC decoder rejects missing result wrong ids and malformed envelopes" {
+    for body in ["null", "[]", "{", r#"{"id":2,"result":null,"error":null}"#,
+        r#"{"id":1,"error":null}"#, r#"{"id":1,"result":1}"#,
+        r#"{"id":1,"id":1,"result":null,"error":null}"#] {
+        let outcome = try decode_response(200, body)
+        assert outcome.is_err()
+    }
+}
+
+test "RPC decoder distinguishes authentication transport status and Core errors" {
+    assert (try decode_response(401, "not json")) == .Err(Error.Authentication)
+    assert (try decode_response(503, "unavailable")) == .Err(Error.HttpStatus { status: 503 })
+    assert (try decode_response(500, r#"{"id":1,"result":null,"error":{"code":-10,"message":"hidden"}}"#)) == .Err(Error.Remote { code: -10 })
+    assert (try decode_response(500, r#"{"id":1,"result":null,"error":null}"#)) == .Err(Error.HttpStatus { status: 500 })
+}
+
+test "RPC chain validation rejects wrong chain genesis and nonzero IBD" {
+    let info = std.json.Value.parse(r#"{"chain":"regtest","blocks":0,"headers":0,"initialblockdownload":true}"#)?
+    let genesis = std.json.Value.Str { value: genesis_hash("regtest")? }
+    assert validate_chain("regtest", info, genesis)?.blocks == 0
+    assert (try validate_chain("mainnet", info, genesis)) == .Err(Error.WrongNetwork)
+    assert (try validate_chain("regtest", info, .Str { value: "00" })) == .Err(Error.WrongGenesis)
+    let syncing = std.json.Value.parse(r#"{"chain":"regtest","blocks":1,"headers":2,"initialblockdownload":true}"#)?
+    assert (try validate_chain("regtest", syncing, genesis)) == .Err(Error.InitialDownload)
+}
+
+test "RPC URL preserves wallet path and replaces URL port without retaining credentials" {
+    let config = noncetake.settings.from_sources(config.Snapshot.new(), "", .Some(r#"{"NETWORK":"regtest","BITCOIN_RPC_URL":"http://name:pw@127.0.0.1:8332/wallet/test?x=y","BITCOIN_RPC_PORT":18443}"#))?
+    assert endpoint(config)? == "http://127.0.0.1:18443/wallet/test?x=y"
+}
+
+test "RPC call uses the actual HTTP service contract and rejects a mismatched id" {
+    let settings = noncetake.settings.from_snapshot(config.Snapshot.new())?
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/", 200, r#"{"id":1,"result":42,"error":null}"#)
+        assert call(settings, "getblockcount", std.json.Value.parse("[]")?)?.as_u64() == .Some(42)
+    }
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/", 200, r#"{"id":9,"result":42,"error":null}"#)
+        assert (try call(settings, "getblockcount", std.json.Value.parse("[]")?)) == .Err(Error.InvalidResponse)
+    }
+}
+
+test "RPC cookie is read again for each call and missing or malformed files fail closed" {
+    let settings = noncetake.settings.from_sources(config.Snapshot.new(), "", .Some(r#"{"BITCOIN_RPC_COOKIEFILE":"/cookie"}"#))?
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/", 200, r#"{"id":1,"result":42,"error":null}"#)
+        assert (try call(settings, "count", std.json.Value.parse("[]")?)) == .Err(Error.ReadCookie)
+        std.sys.write_text("/cookie", "user:a\n")?
+        assert request_auth(settings)? == .Some("Basic dXNlcjph")
+        std.sys.write_text("/cookie", "user:b")?
+        assert request_auth(settings)? == .Some("Basic dXNlcjpi")
+        for value in ["", "missing-colon", ":empty-user", "user:", "a:b\nheader:c"] {
+            std.sys.write_text("/cookie", value)?
+            assert (try call(settings, "count", std.json.Value.parse("[]")?)) == .Err(Error.InvalidCookie)
+        }
+    }
+}
+
+test "RPC URL credentials use percent decoding and explicit settings override them" {
+    let first = noncetake.settings.from_sources(config.Snapshot.new(), "", .Some(r#"{"BITCOIN_RPC_URL":"http://us%65r:%61@127.0.0.1"}"#))?
+    let second = noncetake.settings.from_sources(config.Snapshot.new(), "", .Some(r#"{"BITCOIN_RPC_URL":"http://us%65r:%61@127.0.0.1","BITCOIN_RPC_PASSWORD":"b"}"#))?
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/", 200, r#"{"id":1,"result":42,"error":null}"#)
+        assert request_auth(first)? == .Some("Basic dXNlcjph")
+        assert request_auth(second)? == .Some("Basic dXNlcjpi")
+    }
+}
+
+test "RPC invalid params and zero deadlines fail before opening HTTP" {
+    let settings = noncetake.settings.from_snapshot(config.Snapshot.new())?
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        assert (try call_with_timeout(settings, "count", std.json.Value.parse("[]")?, 0)) == .Err(Error.InvalidParameters)
+        assert (try call(settings, "count", .Null)) == .Err(Error.InvalidParameters)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}

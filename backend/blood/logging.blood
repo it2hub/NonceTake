@@ -1,0 +1,17 @@
+namespace noncetake.logging
+
+pub fn enabled(configured: str, level: str) -> bool {
+    let threshold: u8 = match configured { "debug" => 0, "info" => 1, "warn" => 2, _ => 3 }
+    let severity: u8 = match level { "debug" => 0, "info" => 1, "warn" => 2, _ => 3 }
+    severity >= threshold
+}
+
+pub fn emit(configured: str, level: str, message: str) needs { std.sys.Stdio } {
+    if enabled(configured, level) { std.sys.Stdio.eprintln("[$level] $message") }
+}
+
+test "test_enabled_when_threshold_is_warn_suppresses_lower_levels" {
+    assert !enabled("warn", "debug") && !enabled("warn", "info")
+    assert enabled("warn", "warn") && enabled("warn", "error")
+    assert enabled("debug", "debug") && !enabled("error", "warn")
+}

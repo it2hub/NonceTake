@@ -1,0 +1,177 @@
+/// Compatibility with the gateway's pinned dotenv 18 parser. Pure parsing only: no expansion,
+/// environment mutation or value-bearing diagnostics. Blood's config parser uses another grammar.
+namespace noncetake.dotenv
+
+@derive(Copy)
+pub enum Error { Malformed }
+
+priv fn part(text: str, start: u64, end: u64) -> str fails { Error } {
+    if start > end || end > text.len() || !text.is_char_boundary(start) || !text.is_char_boundary(end) { fail .Malformed }
+    text[start..end].clone()
+}
+
+priv fn whitespace(code: u32) -> bool {
+    (code >= 9 && code <= 13) || code == 32 || code == 160 || code == 5760 ||
+        (code >= 8192 && code <= 8202) || code == 8232 || code == 8233 ||
+        code == 8239 || code == 8287 || code == 12288 || code == 65279
+}
+
+priv fn space_width(text: str, at: u64) -> u64 {
+    if at >= text.len() { return 0 }
+    let decoded = std.text.decode_char(text, at)
+    let code: u32 = decoded.c
+    if whitespace(code) { decoded.len } else { 0 }
+}
+
+priv fn line_end(text: str, at: u64) -> bool {
+    if at >= text.len() { return true }
+    let code: u32 = std.text.decode_char(text, at).c
+    code == 10 || code == 8232 || code == 8233
+}
+
+priv fn skip_space(text: str, start: u64) -> u64 {
+    let at = start
+    loop {
+        let width = space_width(text, at)
+        if width == 0 { return at }
+        at += width
+    }
+}
+
+priv fn next_line(text: str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        let ended = line_end(text, at)
+        at += decoded.len
+        if ended { return at }
+    }
+    at
+}
+
+priv fn trim(text: str) -> str fails { Error } {
+    let start = skip_space(text, 0)
+    let at = start
+    let end = start
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        let code: u32 = decoded.c
+        at += decoded.len
+        if !whitespace(code) { end = at }
+    }
+    part(text, start, end)?
+}
+
+priv fn key_byte(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
+        (byte >= '0' && byte <= '9') || byte == '_' || byte == '.' || byte == '-'
+}
+
+/// The colon alternative consumes exactly its first whitespace character; equals consumes none.
+priv fn assignment(text: str, start: u64) -> Option<(u64, u64)> {
+    let end = start
+    while end < text.len() && key_byte(text.byte(end)) { end += 1 }
+    if end == start { return .None }
+    let delimiter = skip_space(text, end)
+    if delimiter < text.len() && text.byte(delimiter) == '=' { return .Some((end, delimiter + 1)) }
+    if end < text.len() && text.byte(end) == ':' {
+        let width = space_width(text, end + 1)
+        if width > 0 { return .Some((end, end + 1 + width)) }
+    }
+    .None
+}
+
+priv fn quote(byte: u8) -> bool { byte == 39u8 || byte == 34u8 || byte == 96u8 }
+
+/// Match the legacy quote alternative, retaining an earlier escaped closing quote when a later
+/// unescaped quote has an invalid tail. An unmatched quote falls back to the unquoted alternative.
+priv fn quoted_end(text: str, start: u64) -> Option<(u64, u64)> {
+    if start >= text.len() || !quote(text.byte(start)) { return .None }
+    let mark = text.byte(start)
+    let at = start + 1
+    let found: Option<(u64, u64)> = .None
+    while at < text.len() {
+        if text.byte(at) == mark {
+            let tail = at + 1
+            while tail < text.len() && !line_end(text, tail) && space_width(text, tail) > 0 {
+                tail += space_width(text, tail)
+            }
+            if tail == text.len() || line_end(text, tail) || text.byte(tail) == '#' {
+                found = .Some((at + 1, if tail < text.len() && text.byte(tail) == '#' { next_line(text, tail) } else { tail }))
+            }
+            if text.byte(at - 1) != 92u8 { break }
+        }
+        at += std.text.decode_char(text, at).len
+    }
+    found
+}
+
+/// dotenv strips matching quote pairs using multiline anchors, including Unicode line separators.
+priv fn strip_quotes(text: str) -> str fails { Error } {
+    let out: str = ""
+    let copied = 0u64
+    let anchor = 0u64
+    while anchor < text.len() {
+        if quote(text.byte(anchor)) {
+            let mark = text.byte(anchor)
+            let scan = anchor + 1
+            let close: Option<u64> = .None
+            while scan < text.len() {
+                if text.byte(scan) == mark && line_end(text, scan + 1) { close = .Some(scan) }
+                scan += std.text.decode_char(text, scan).len
+            }
+            if close is .Some(end) {
+                out.push(part(text, copied, anchor)?)
+                out.push(part(text, anchor + 1, end)?)
+                copied = end + 1
+                anchor = next_line(text, copied)
+                continue
+            }
+        }
+        anchor = next_line(text, anchor)
+    }
+    out.push(part(text, copied, text.len())?)
+    out
+}
+
+pub fn parse(text: str) -> config.Snapshot fails { Error } {
+    let input = text.replace("\r\n", "\n").replace("\r", "\n")
+    let pairs: Vec<(str, str)> = []
+    let at = 0u64
+    while at < input.len() {
+        at = skip_space(input, at)
+        if at == input.len() { break }
+        if input.byte(at) == '#' { at = next_line(input, at); continue }
+        let original = at
+        let key_start = at
+        let matched: Option<(u64, u64)> = .None
+        if input.len() - at >= 7 && input.byte(at) == 'e' && input.byte(at + 1) == 'x' &&
+            input.byte(at + 2) == 'p' && input.byte(at + 3) == 'o' && input.byte(at + 4) == 'r' &&
+            input.byte(at + 5) == 't' && space_width(input, at + 6) > 0 {
+            let exported = skip_space(input, at + 6)
+            matched = assignment(input, exported)
+            if matched is .Some { key_start = exported }
+        }
+        if matched is .None { matched = assignment(input, at) }
+        let .Some((key_end, value_start)) = matched else { at = next_line(input, original); continue }
+        let key = part(input, key_start, key_end)?
+        let first = skip_space(input, value_start)
+        let end = value_start
+        if quoted_end(input, first) is .Some((closed, next)) {
+            end = closed
+            at = next
+        } else {
+            while end < input.len() && input.byte(end) != 10u8 && input.byte(end) != '#' {
+                end += std.text.decode_char(input, end).len
+            }
+            at = if end < input.len() && input.byte(end) == '#' { next_line(input, end) } else { end }
+        }
+        let raw = trim(part(input, value_start, end)?)?
+        let double = !raw.is_empty() && raw.byte(0) == 34u8
+        let value = strip_quotes(raw)?
+        if double { value = value.replace("\\n", "\n").replace("\\r", "\r") }
+        // JavaScript's legacy plain-object __proto__ setter does not create an own entry.
+        if key != "__proto__" { pairs.push((key, value)) }
+    }
+    config.Snapshot.from_pairs(move pairs, ".env")
+}

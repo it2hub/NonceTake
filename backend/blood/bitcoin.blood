@@ -1,0 +1,515 @@
+namespace noncetake.bitcoin
+
+/// Recoverable wire-format errors; untrusted input must never reach an unchecked slice.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidHex,
+    Truncated { at: u64 },
+    NonCanonical { at: u64 },
+    InvalidTarget,
+    InvalidHeader,
+    InvalidTransaction,
+    InvalidAddress,
+    WrongNetwork,
+    Limit,
+}
+
+pub const MAX_BLOCK_BYTES: u64 = 4_000_000
+pub const MAX_MONEY: u64 = 2_100_000_000_000_000
+
+@derive(Eq, Show)
+pub struct Header {
+    pub version: u32
+    pub previous: [u8; 32]
+    pub merkle: [u8; 32]
+    pub time: u32
+    pub bits: u32
+    pub nonce: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Compact { pub value: u64, pub next: u64 }
+
+pub fn decode_hex(text: str) -> Vec<u8> fails { Error } {
+    std.enc.hex_decode_vec(text) catch { std.Malformed { .. } => fail .InvalidHex }
+}
+
+pub fn encode_hex(bytes: [u8]) -> str { std.enc.hex_str(bytes) }
+
+pub fn hash256(bytes: [u8]) -> [u8; 32] {
+    let first = std.crypto.sha256(bytes)
+    std.crypto.sha256(first)
+}
+
+priv fn require_bytes(bytes: [u8], at: u64, count: u64) fails { Error } {
+    if at > bytes.len() || count > bytes.len() - at { fail .Truncated { at } }
+}
+
+priv fn copy_hash(bytes: [u8]) -> [u8; 32] fails { Error } {
+    if bytes.len() != 32 { fail .InvalidHeader }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    out
+}
+
+pub fn hash_from_display(text: str) -> [u8; 32] fails { Error } {
+    let bytes = decode_hex(text)?
+    if bytes.len() != 32 { fail .InvalidHex }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = bytes[31 - i] }
+    out
+}
+
+pub fn hash_to_display(hash: [u8; 32]) -> str {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = hash[31 - i] }
+    encode_hex(out)
+}
+
+/// Stratum V1 reverses bytes inside each four-byte word of the wire-order prevhash.
+pub fn hash_to_stratum(hash: [u8; 32]) -> str {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = hash[(i / 4) * 4 + 3 - i % 4] }
+    encode_hex(out)
+}
+
+priv fn hash_from_stratum(text: str) -> [u8; 32] fails { Error } {
+    let bytes = decode_hex(text)?
+    if bytes.len() != 32 { fail .InvalidHex }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = bytes[(i / 4) * 4 + 3 - i % 4] }
+    out
+}
+
+/// Decodes nBits into a 256-bit unsigned target in wire (little-endian) byte order.
+pub fn compact_target(bits: u32) -> [u8; 32] fails { Error } {
+    let size: u64 = (bits >> 24).to_u64()
+    let word: u32 = bits & 0x007fffff
+    if word == 0 || (bits & 0x00800000) != 0 { fail .InvalidTarget }
+    let out: [u8; 32] = [0u8; 32]
+    if size <= 3 {
+        let small: u32 = word >> ((3 - size) * 8).to_u32()
+        if small == 0 { fail .InvalidTarget }
+        for i in 0..3 { out[i] = ((small >> (i * 8).to_u32()) & 255).to_u8() }
+    } else {
+        for i in 0..3 {
+            let byte: u8 = ((word >> (i * 8).to_u32()) & 255).to_u8()
+            let at: u64 = size - 3 + i
+            if at >= 32 {
+                if byte != 0 { fail .InvalidTarget }
+            } else { out[at] = byte }
+        }
+    }
+    out
+}
+
+pub fn target_compare(a: [u8; 32], b: [u8; 32]) -> i32 {
+    let i: u64 = 32
+    while i > 0 {
+        i -= 1
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    0
+}
+
+pub fn hash_meets(hash: [u8; 32], target: [u8; 32]) -> bool { target_compare(hash, target) <= 0 }
+
+pub fn encode_header(header: Header) -> [u8; 80] {
+    let out: [u8; 80] = [0u8; 80]
+    std.bytes.store_u32_le_slice(mut out, 0, header.version)
+    for i in 0..32 { out[4 + i] = header.previous[i]; out[36 + i] = header.merkle[i] }
+    std.bytes.store_u32_le_slice(mut out, 68, header.time)
+    std.bytes.store_u32_le_slice(mut out, 72, header.bits)
+    std.bytes.store_u32_le_slice(mut out, 76, header.nonce)
+    out
+}
+
+pub fn parse_header(bytes: [u8]) -> Header fails { Error } {
+    if bytes.len() != 80 { fail .InvalidHeader }
+    Header {
+        version: std.bytes.load_u32_le(bytes, 0)
+        previous: copy_hash(bytes[4..36])?
+        merkle: copy_hash(bytes[36..68])?
+        time: std.bytes.load_u32_le(bytes, 68)
+        bits: std.bytes.load_u32_le(bytes, 72)
+        nonce: std.bytes.load_u32_le(bytes, 76)
+    }
+}
+
+pub fn read_compact(bytes: [u8], at: u64, maximum: u64) -> Compact fails { Error } {
+    require_bytes(bytes, at, 1)?
+    let tag: u8 = bytes[at]
+    let width: u64 = if tag < 253 { 0 } else if tag == 253 { 2 } else if tag == 254 { 4 } else { 8 }
+    require_bytes(bytes, at + 1, width)?
+    let value: u64 = if width == 0 { tag.to_u64() } else {
+        let decoded: u64 = 0
+        for i in 0..width { decoded |= bytes[at + 1 + i].to_u64() << (i * 8) }
+        decoded
+    }
+    if (width == 2 && value < 253) || (width == 4 && value <= 65535) || (width == 8 && value <= 4294967295) {
+        fail .NonCanonical { at }
+    }
+    if value > maximum { fail .Limit }
+    Compact { value, next: at + 1 + width }
+}
+
+pub fn write_compact(value: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if value < 253 { out.push(value.to_u8()) } else if value <= 65535 {
+        out.push(253)
+        out.push_u16_le(value.to_u16())
+    } else if value <= 4294967295 {
+        out.push(254)
+        out.push_u32_le(value.to_u32())
+    } else {
+        out.push(255)
+        out.push_u64_le(value)
+    }
+    out
+}
+
+/// Minimal signed-magnitude ScriptNum bytes, without a push opcode.
+pub fn script_num(value: i64) -> Vec<u8> {
+    if value == 0 { return [] }
+    let negative: bool = value < 0
+    let magnitude: u64 = if negative { (-(value + 1)).to_u64() + 1 } else { value.to_u64() }
+    let out: Vec<u8> = []
+    while magnitude > 0 {
+        out.push((magnitude & 255).to_u8())
+        magnitude >>= 8
+    }
+    let last: u64 = out.len() - 1
+    if (out[last] & 128) != 0 { out.push(if negative { 128 } else { 0 }) }
+    else if negative { out[last] |= 128 }
+    out
+}
+
+/// Coinbase height as CScript's minimal integer push, including OP_0 and OP_1..OP_16.
+pub fn bip34_height(height: u64) -> Vec<u8> fails { Error } {
+    if height == 0 { return [0] }
+    if height <= 16 { return [(80 + height).to_u8()] }
+    if height > std.i64.MAX.to_u64() { fail .Limit }
+    let number = script_num(height.to_i64())
+    let out: Vec<u8> = [number.len().to_u8()]
+    out.push_bytes(number)
+    out
+}
+
+priv fn pair_hash(a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
+    let joined: [u8; 64] = [0u8; 64]
+    for i in 0..32 { joined[i] = a[i]; joined[32 + i] = b[i] }
+    hash256(joined)
+}
+
+pub fn merkle_root(hashes: [[u8; 32]]) -> [u8; 32] fails { Error } {
+    if hashes.len() == 0 { fail .InvalidTransaction }
+    let level = hashes.to_vec()
+    while level.len() > 1 {
+        let next: Vec<[u8; 32]> = []
+        let i: u64 = 0
+        while i < level.len() {
+            let right: u64 = if i + 1 < level.len() { i + 1 } else { i }
+            next.push(pair_hash(level[i], level[right]))
+            i += 2
+        }
+        level = move next
+    }
+    level[0]
+}
+
+pub fn merkle_branch(hashes: [[u8; 32]], index: u64) -> Vec<[u8; 32]> fails { Error } {
+    if hashes.len() == 0 || index >= hashes.len() { fail .InvalidTransaction }
+    let level = hashes.to_vec()
+    let pos = index
+    let result: Vec<[u8; 32]> = []
+    while level.len() > 1 {
+        let sibling: u64 = pos ^ 1
+        result.push(level[if sibling < level.len() { sibling } else { pos }])
+        let next: Vec<[u8; 32]> = []
+        let i: u64 = 0
+        while i < level.len() {
+            let right: u64 = if i + 1 < level.len() { i + 1 } else { i }
+            next.push(pair_hash(level[i], level[right]))
+            i += 2
+        }
+        pos /= 2
+        level = move next
+    }
+    result
+}
+
+pub fn merkle_from_branch(leaf: [u8; 32], branch: [[u8; 32]], index: u64) -> [u8; 32] fails { Error } {
+    if branch.len() > 64 { fail .Limit }
+    let out = leaf
+    let pos = index
+    for sibling in branch {
+        out = if (pos & 1) == 0 { pair_hash(out, sibling) } else { pair_hash(sibling, out) }
+        pos >>= 1
+    }
+    if pos != 0 { fail .InvalidTransaction }
+    out
+}
+
+pub fn coinbase_branch(transaction_ids: [[u8; 32]]) -> Vec<[u8; 32]> fails { Error } {
+    let leaves: Vec<[u8; 32]> = [[0u8; 32]]
+    for txid in transaction_ids { leaves.push(txid) }
+    merkle_branch(leaves, 0)?
+}
+
+@derive(Eq, Show)
+pub struct TxOutput { pub value: u64, pub script: Vec<u8> }
+
+@derive(Eq, Show)
+pub struct Transaction {
+    pub txid: [u8; 32]
+    pub wtxid: [u8; 32]
+    pub base_size: u64
+    pub total_size: u64
+    pub weight: u64
+    pub input_count: u64
+    pub outputs: Vec<TxOutput>
+    pub has_witness: bool
+    pub is_coinbase: bool
+}
+
+/// Parses exactly one complete transaction. This validates framing, not scripts or UTXOs.
+pub fn parse_transaction(bytes: [u8]) -> Transaction fails { Error } {
+    if bytes.len() > MAX_BLOCK_BYTES { fail .Limit }
+    require_bytes(bytes, 0, 5)?
+    let at: u64 = 4
+    let has_witness: bool = false
+    if bytes[at] == 0 {
+        require_bytes(bytes, at, 2)?
+        if bytes[at + 1] != 1 { fail .InvalidTransaction }
+        has_witness = true
+        at += 2
+    }
+    let body_start: u64 = at
+    let vin = read_compact(bytes, at, bytes.len() / 41)?
+    if vin.value == 0 { fail .InvalidTransaction }
+    at = vin.next
+    let is_coinbase: bool = false
+    for input in 0..vin.value {
+        require_bytes(bytes, at, 36)?
+        if input == 0 && vin.value == 1 {
+            let null_hash: bool = true
+            for i in 0..32 { if bytes[at + i] != 0 { null_hash = false } }
+            is_coinbase = null_hash && std.bytes.load_u32_le(bytes, at + 32) == 0xffffffff
+        }
+        at += 36
+        let script = read_compact(bytes, at, MAX_BLOCK_BYTES)?
+        at = script.next
+        require_bytes(bytes, at, script.value + 4)?
+        at += script.value + 4
+    }
+    let vout = read_compact(bytes, at, bytes.len() / 9)?
+    if vout.value == 0 { fail .InvalidTransaction }
+    at = vout.next
+    let outputs: Vec<TxOutput> = []
+    let sum: u64 = 0
+    for _ in 0..vout.value {
+        require_bytes(bytes, at, 8)?
+        let value: u64 = std.bytes.load_u64_le(bytes, at)
+        if value > MAX_MONEY || sum > MAX_MONEY - value { fail .InvalidTransaction }
+        sum += value
+        at += 8
+        let script = read_compact(bytes, at, MAX_BLOCK_BYTES)?
+        at = script.next
+        require_bytes(bytes, at, script.value)?
+        outputs.push(TxOutput { value, script: bytes[at..at + script.value].to_vec() })
+        at += script.value
+    }
+    let body_end: u64 = at
+    if has_witness {
+        let any_witness: bool = false
+        for _ in 0..vin.value {
+            let stack = read_compact(bytes, at, bytes.len())?
+            at = stack.next
+            if stack.value > 0 { any_witness = true }
+            for _ in 0..stack.value {
+                let item = read_compact(bytes, at, MAX_BLOCK_BYTES)?
+                at = item.next
+                require_bytes(bytes, at, item.value)?
+                at += item.value
+            }
+        }
+        if !any_witness { fail .InvalidTransaction }
+    }
+    require_bytes(bytes, at, 4)?
+    if bytes.len() - at != 4 { fail .InvalidTransaction }
+    let stripped: Vec<u8> = []
+    stripped.push_bytes(bytes[0..4])
+    stripped.push_bytes(bytes[body_start..body_end])
+    stripped.push_bytes(bytes[at..at + 4])
+    let weight: u64 = stripped.len() * 3 + bytes.len()
+    if weight > MAX_BLOCK_BYTES { fail .Limit }
+    Transaction {
+        txid: hash256(stripped)
+        wtxid: hash256(bytes)
+        base_size: stripped.len()
+        total_size: bytes.len()
+        weight
+        input_count: vin.value
+        outputs
+        has_witness
+        is_coinbase
+    }
+}
+
+priv const BASE58: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+priv const BECH32: str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+priv fn alphabet_value(alphabet: str, byte: u8) -> u8 fails { Error } {
+    for i in 0..alphabet.len() { if alphabet.byte(i) == byte { return i.to_u8() } }
+    fail .InvalidAddress
+}
+
+priv fn base58_script(address: str, network: str) -> Vec<u8> fails { Error } {
+    if address.len() < 26 || address.len() > 35 { fail .InvalidAddress }
+    let decoded: [u8; 25] = [0u8; 25]
+    for i in 0..address.len() {
+        let carry: u32 = alphabet_value(BASE58, address.byte(i))?.to_u32()
+        let j: u64 = 25
+        while j > 0 {
+            j -= 1
+            carry += decoded[j].to_u32() * 58
+            decoded[j] = (carry & 255).to_u8()
+            carry >>= 8
+        }
+        if carry != 0 { fail .InvalidAddress }
+    }
+    let leading_text: u64 = 0
+    while leading_text < address.len() && address.byte(leading_text) == 49 { leading_text += 1 }
+    let leading_bytes: u64 = 0
+    while leading_bytes < 25 && decoded[leading_bytes] == 0 { leading_bytes += 1 }
+    if leading_text != leading_bytes { fail .InvalidAddress }
+    let checksum = hash256(decoded[0..21])
+    for i in 0..4 { if decoded[21 + i] != checksum[i] { fail .InvalidAddress } }
+    let main: bool = network == "mainnet" || network == "bitcoin"
+    let test_network: bool = network == "testnet" || network == "regtest"
+    if !main && !test_network { fail .WrongNetwork }
+    let public_version: u8 = if main { 0 } else { 111 }
+    let script_version: u8 = if main { 5 } else { 196 }
+    let out: Vec<u8> = []
+    if decoded[0] == public_version {
+        out.push_bytes([0x76, 0xa9, 0x14])
+        out.push_bytes(decoded[1..21])
+        out.push_bytes([0x88, 0xac])
+    } else if decoded[0] == script_version {
+        out.push_bytes([0xa9, 0x14])
+        out.push_bytes(decoded[1..21])
+        out.push(0x87)
+    } else { fail .WrongNetwork }
+    out
+}
+
+priv fn bech32_step(check: u32, value: u8) -> u32 {
+    let top: u32 = check >> 25
+    let next: u32 = ((check & 0x1ffffff) << 5) ^ value.to_u32()
+    let generators: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
+    for i in 0..5 { if ((top >> i.to_u32()) & 1) != 0 { next ^= generators[i] } }
+    next
+}
+
+priv fn witness_script(address: str, network: str) -> Vec<u8> fails { Error } {
+    if address.len() < 8 || address.len() > 90 { fail .InvalidAddress }
+    let upper: bool = false
+    let lower: bool = false
+    let separator: u64 = std.u64.MAX
+    for i in 0..address.len() {
+        let byte = address.byte(i)
+        if byte < 33 || byte > 126 { fail .InvalidAddress }
+        if byte >= 65 && byte <= 90 { upper = true }
+        if byte >= 97 && byte <= 122 { lower = true }
+        if byte == 49 { separator = i }
+    }
+    if upper && lower { fail .InvalidAddress }
+    if separator == std.u64.MAX || separator == 0 || address.len() - separator - 1 < 7 { fail .InvalidAddress }
+    let normalized = std.text.ascii_lower_str(address)
+    let prefix = normalized[0..separator]
+    let expected = if network == "mainnet" || network == "bitcoin" { "bc" }
+        else if network == "testnet" { "tb" }
+        else if network == "regtest" { "bcrt" }
+        else { fail .WrongNetwork }
+    if prefix != expected { fail .WrongNetwork }
+    let check: u32 = 1
+    for i in 0..prefix.len() { check = bech32_step(check, prefix.byte(i) >> 5) }
+    check = bech32_step(check, 0)
+    for i in 0..prefix.len() { check = bech32_step(check, prefix.byte(i) & 31) }
+    let words: Vec<u8> = []
+    for i in separator + 1..normalized.len() {
+        let word = alphabet_value(BECH32, normalized.byte(i))?
+        words.push(word)
+        check = bech32_step(check, word)
+    }
+    let version: u8 = words[0]
+    if version > 16 { fail .InvalidAddress }
+    if (version == 0 && check != 1) || (version != 0 && check != 0x2bc830a3) { fail .InvalidAddress }
+    let program: Vec<u8> = []
+    let accumulator: u32 = 0
+    let bits: u32 = 0
+    for i in 1..words.len() - 6 {
+        accumulator = ((accumulator << 5) | words[i].to_u32()) & 4095
+        bits += 5
+        if bits >= 8 {
+            bits -= 8
+            program.push(((accumulator >> bits) & 255).to_u8())
+        }
+    }
+    if bits >= 5 || ((accumulator << (8 - bits)) & 255) != 0 { fail .InvalidAddress }
+    if program.len() < 2 || program.len() > 40 { fail .InvalidAddress }
+    if version == 0 && program.len() != 20 && program.len() != 32 { fail .InvalidAddress }
+    if version == 1 && (program.len() != 32 || !valid_xonly_key(program)) { fail .InvalidAddress }
+    let out: Vec<u8> = [if version == 0 { 0 } else { 80 + version }, program.len().to_u8()]
+    out.push_bytes(program)
+    out
+}
+
+/// Converts checked Bitcoin address encodings to scripts, including Taproot x-only admission.
+pub fn payout_script(address: str, network: str) -> Vec<u8> fails { Error } {
+    if address.len() > 90 { fail .InvalidAddress }
+    let lower = std.text.ascii_lower_str(address)
+    if lower.starts_with("bc1") || lower.starts_with("tb1") || lower.starts_with("bcrt1") {
+        witness_script(address, network)?
+    } else { base58_script(address, network)? }
+}
+
+priv fn field_prime() -> uint.U256 {
+    uint.U256.from_limbs([0xfffffffefffffc2f, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff])
+}
+
+priv fn field_multiply(a: uint.U256, b: uint.U256, prime: uint.U256) -> uint.U256 fails { Error } {
+    let product = a.mul_wide(b)
+    let (_, remainder) = product.div_rem_u256(prime) catch {
+        std.DivByZero {} => fail .InvalidAddress
+        std.Overflow {} => fail .InvalidAddress
+    }
+    remainder
+}
+
+/// Standard secp256k1 point admission: x < p and y^2 = x^3 + 7 has a field solution.
+/// Uses the existing fixed-width integer library; no signing, key recovery or custom hash.
+priv fn xonly_check(bytes: [u8]) -> bool fails { Error } {
+    let x = uint.U256.from_be_bytes(copy_hash(bytes)?)
+    let prime = field_prime()
+    if !x.lt(prime) { return false }
+    let square = field_multiply(x, x, prime)?
+    let cube = field_multiply(square, x, prime)?
+    // prime + 7 fits U256, so adding seven to a reduced field value cannot wrap.
+    let rhs = cube.wrapping_add(uint.U256.from_u64(7)).rem(prime) catch { std.DivByZero {} => fail .InvalidAddress }
+    // secp256k1's p is 3 mod 4; this is its standard square-root candidate exponent.
+    let exponent = prime.wrapping_add(uint.U256.ONE).shr(2)
+    let candidate = uint.U256.ONE
+    let power = rhs
+    for bit in 0..256 {
+        if exponent.bit(bit) { candidate = field_multiply(candidate, power, prime)? }
+        power = field_multiply(power, power, prime)?
+    }
+    field_multiply(candidate, candidate, prime)? == rhs
+}
+
+pub fn valid_xonly_key(bytes: [u8]) -> bool {
+    if bytes.len() != 32 { return false }
+    match (try xonly_check(bytes)) { .Ok(valid) => valid, .Err(_) => false }
+}

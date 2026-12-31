@@ -1,0 +1,34 @@
+services:
+  noncetake:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: noncetake:local
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file: .env
+    ports:
+      - "${STRATUM_BIND:-127.0.0.1}:${STRATUM_PORT:-3333}:3333/tcp"
+      - "${WEB_BIND:-127.0.0.1}:${API_PORT:-3334}:3334/tcp"
+    volumes:
+      - noncetake-data:/app/DB
+    environment:
+      API_HOST: 0.0.0.0
+      STRATUM_HOST: 0.0.0.0
+      API_PORT: "3334"
+      STRATUM_PORT: "3333"
+      DATABASE_PATH: /app/DB/noncetake.sqlite
+    healthcheck:
+      test: ["CMD", "python3", "/app/scripts/healthcheck.py"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  noncetake-data:

@@ -1,0 +1,182 @@
+namespace noncetake.jobs
+
+priv fn tip(id: u8, height: u32) -> Tip { Tip { hash: [id; 32], height } }
+
+test "new coordinator has no ready work" {
+    let c = Coordinator.new(5000, 30000)?
+    assert !c.ready()
+    assert c.active().is_none()
+}
+
+test "validated core publication is clean only when parent changes" {
+    let c = Coordinator.new(5000, 30000)?
+    let first = c.begin_refresh()?
+    assert c.accept_core(first, tip(1, 10))?
+    assert c.active().unwrap_or(Publication { generation: 0, parent: tip(0, 0), source: .Core, clean: false }).clean
+    let second = c.begin_refresh()?
+    assert c.accept_core(second, tip(1, 10))?
+    assert !(c.active().unwrap_or(Publication { generation: 0, parent: tip(0, 0), source: .Core, clean: true })).clean
+}
+
+test "late core response cannot overwrite newer response" {
+    let c = Coordinator.new(5000, 30000)?
+    let old = c.begin_refresh()?
+    let fresh = c.begin_refresh()?
+    assert c.accept_core(fresh, tip(2, 11))?
+    assert !c.accept_core(old, tip(1, 10))?
+    assert c.core_tip() == .Some(tip(2, 11))
+}
+
+test "withdrawal fences an outstanding core response" {
+    let c = Coordinator.new(5000, 30000)?
+    let token = c.begin_refresh()?
+    c.withdraw()?
+    assert !c.accept_core(token, tip(1, 10))?
+    assert !c.ready()
+    assert c.active().is_none()
+}
+
+test "fast publication fences old full template and does not renew its deadline" {
+    let c = Coordinator.new(5000, 30000)?
+    let initial = c.begin_refresh()?
+    assert c.accept_core(initial, tip(1, 10))?
+    let old = c.begin_refresh()?
+    assert c.accept_fast(tip(1, 10).hash, tip(2, 11), 100)?
+    assert !c.accept_core(old, tip(1, 10))?
+    assert c.accept_fast(tip(2, 11).hash, tip(3, 12), 5000)?
+    c.expire(5100)?
+    let .Some(active) = c.active() else { assert false; return }
+    assert active.source == .Core
+    assert active.parent == tip(1, 10)
+    assert active.clean
+}
+
+test "fast publication rejects missing work wrong parent and skipped height" {
+    let c = Coordinator.new(5000, 30000)?
+    assert !c.accept_fast(tip(1, 10).hash, tip(2, 11), 0)?
+    let token = c.begin_refresh()?
+    assert c.accept_core(token, tip(1, 10))?
+    assert !c.accept_fast(tip(0, 10).hash, tip(2, 11), 0)?
+    assert !c.accept_fast(tip(1, 10).hash, tip(2, 12), 0)?
+}
+
+test "repeated rpc failures cannot extend the fixed grace period" {
+    let c = Coordinator.new(5000, 30000)?
+    let token = c.begin_refresh()?
+    assert c.accept_core(token, tip(1, 10))?
+    c.transient_failure(100)?
+    assert !c.ready()
+    assert c.active().is_some()
+    c.transient_failure(30099)?
+    assert c.active().is_some()
+    c.expire(30100)?
+    assert c.active().is_none()
+}
+
+test "zero rpc grace withdraws work immediately" {
+    let c = Coordinator.new(5000, 0)?
+    let token = c.begin_refresh()?
+    assert c.accept_core(token, tip(1, 10))?
+    c.transient_failure(100)?
+    assert c.active().is_none()
+}
+
+test "fresh validated template clears rpc failure grace" {
+    let c = Coordinator.new(5000, 30000)?
+    let initial = c.begin_refresh()?
+    assert c.accept_core(initial, tip(1, 10))?
+    c.transient_failure(100)?
+    let recovered = c.begin_refresh()?
+    assert c.accept_core(recovered, tip(2, 11))?
+    c.expire(30100)?
+    assert c.ready()
+    assert c.active().is_some()
+}
+
+test "pending notify keeps newest generation and inherits clean" {
+    let slot = NotifySlot.new()
+    slot.offer(Publication { generation: 1, parent: tip(1, 10), source: .Fast, clean: true })
+    slot.offer(Publication { generation: 2, parent: tip(2, 11), source: .Core, clean: false })
+    slot.offer(Publication { generation: 1, parent: tip(1, 10), source: .Fast, clean: true })
+    let .Some(next) = slot.take() else { assert false; return }
+    assert next.generation == 2
+    assert next.clean
+    assert slot.take().is_none()
+}
+
+test "expired intermediate fast header cannot restart speculation" {
+    let c = Coordinator.new(5000, 30000)?
+    let initial = c.begin_refresh()?
+    assert c.accept_core(initial, tip(1, 10))?
+    assert c.accept_fast(tip(1, 10).hash, tip(2, 11), 100)?
+    assert c.accept_fast(tip(2, 11).hash, tip(3, 12), 200)?
+    c.expire(5100)?
+    assert !c.accept_fast(tip(1, 10).hash, tip(2, 11), 5200)?
+}
+
+test "core template behind fast tip updates fallback without rolling back active work" {
+    let c = Coordinator.new(5000, 30000)?
+    let initial = c.begin_refresh()?
+    assert c.accept_core(initial, tip(1, 10))?
+    assert c.accept_fast(tip(1, 10).hash, tip(2, 11), 100)?
+    let fresh = c.begin_refresh()?
+    assert c.accept_core(fresh, tip(1, 10))?
+    let .Some(active) = c.active() else { assert false; return }
+    assert active.source == .Fast
+    assert active.parent == tip(2, 11)
+}
+
+test "replaying a completed response cannot clear a later rpc outage" {
+    let c = Coordinator.new(5000, 30000)?
+    let initial = c.begin_refresh()?
+    assert c.accept_core(initial, tip(1, 10))?
+    c.transient_failure(100)?
+    assert !c.accept_core(initial, tip(1, 10))?
+    assert !c.ready()
+}
+
+test "test_accept_core_when_inflight_response_predates_failure_preserves_outage" {
+    let c = Coordinator.new(5000, 30000)?
+    let initial = c.begin_refresh()?
+    assert c.accept_core(initial, tip(1, 10))?
+    let outstanding = c.begin_refresh()?
+    c.transient_failure(100)?
+    assert !c.accept_core(outstanding, tip(1, 10))?
+    assert !c.ready()
+    c.expire(30100)?
+    assert c.active().is_none()
+}
+
+test "test_accept_core_when_recovery_predates_another_failure_requires_fresh_request" {
+    let c = Coordinator.new(5000, 30000)?
+    let initial = c.begin_refresh()?
+    assert c.accept_core(initial, tip(1, 10))?
+    c.transient_failure(100)?
+    let recovery = c.begin_refresh()?
+    c.transient_failure(200)?
+    assert !c.accept_core(recovery, tip(1, 10))?
+    let fresh = c.begin_refresh()?
+    assert c.accept_core(fresh, tip(2, 11))?
+    c.expire(30100)?
+    assert c.ready()
+    assert c.core_tip() == .Some(tip(2, 11))
+}
+
+test "test_transient_failure_when_deadline_overflows_returns_error_without_degrading_work" {
+    let c = Coordinator.new(5000, 30000)?
+    let initial = c.begin_refresh()?
+    assert c.accept_core(initial, tip(1, 10))?
+    assert (try c.transient_failure(std.u64.MAX)) is .Err(.Exhausted)
+    assert c.ready()
+    assert c.active().is_some()
+}
+
+test "test_transient_failure_when_request_sequence_exhausted_preserves_work" {
+    let c = Coordinator.new(5000, 30000)?
+    let initial = c.begin_refresh()?
+    assert c.accept_core(initial, tip(1, 10))?
+    c.request_sequence = std.u64.MAX
+    assert (try c.transient_failure(100)) is .Err(.Exhausted)
+    assert c.ready()
+    assert c.active().is_some()
+}

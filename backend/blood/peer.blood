@@ -1,0 +1,198 @@
+namespace noncetake.peer
+
+@derive(Copy, Eq, Show)
+pub enum Error { InvalidEndpoint, Protocol, QueueFull }
+
+/// The runtime owner alone owns `fd`; borrowed native wrappers are always detached.
+/// P2P is a refresh hint here: every publication still requires complete RPC validation.
+pub struct Peer {
+    priv address: Option<std.sys.SocketAddr>
+    priv fd: i32 = -1
+    priv magic: u32
+    priv decoder: noncetake.p2p.Decoder
+    priv tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv version: bool = false
+    pub handshake: bool = false
+    priv verack: bool = false
+    priv next_connect: u64 = 0
+    priv opened: u64 = 0
+    priv last_input: u64 = 0
+    priv last_ping: u64 = 0
+    priv locator: Option<[u8; 32]> = .None
+    priv headers: Vec<[u8; 80]> = []
+    priv log_level: str = "info"
+}
+
+pub fn Peer.new(settings: noncetake.settings.Settings) -> Peer fails { Error } {
+    let magic = noncetake.p2p.network_magic(settings.network) catch { _ => fail .InvalidEndpoint }
+    let address: Option<std.sys.SocketAddr> = if settings.p2p_fast_peer.is_empty() { .None } else {
+        let parsed = std.sys.SocketAddr.parse(settings.p2p_fast_peer) catch { std.Malformed { .. } => fail .InvalidEndpoint }
+        if parsed.port() == 0 { fail .InvalidEndpoint }
+        .Some(parsed)
+    }
+    Peer { address, magic, decoder: noncetake.p2p.Decoder.new(magic), log_level: settings.log_level.clone() }
+}
+
+pub fn Peer.take_headers(mut peer: Peer) -> Vec<[u8; 80]> {
+    let headers = std.mem.take(mut peer.headers)
+    headers
+}
+
+priv fn Peer.enqueue(mut peer: Peer, command: str, payload: [u8]) fails { Error } {
+    let frame = noncetake.p2p.encode_message(peer.magic, command, payload) catch { _ => fail .Protocol }
+    if frame.len() > 65536 || peer.tx.len() > 65536 - frame.len() { fail .QueueFull }
+    peer.tx.push_bytes(frame)
+}
+
+pub fn Peer.version_payload(peer: Peer, height: u32, unix_time: u64, nonce: u64) -> Vec<u8> fails { Error } {
+    let .Some(address) = peer.address else { fail .InvalidEndpoint }
+    let payload = noncetake.p2p.encode_version(height, unix_time, nonce, [0u8; 16], address.port()) catch { _ => fail .Protocol }
+    // This gateway receives block hints; it does not serve an archive, witness blocks or
+    // a limited block history. Preserve the shared codec while advertising honest services.
+    for i in 4..12 { payload[i] = 0 }
+    payload
+}
+
+/// Pure incremental receive path; each transport batch is capped at 32 KiB.
+pub fn Peer.receive(mut peer: Peer, bytes: [u8]) -> bool fails { Error } {
+    if bytes.len() > 32768 { fail .Protocol }
+    let events = peer.decoder.feed(bytes) catch { _ => fail .Protocol }
+    if peer.decoder.retained_bytes() > noncetake.p2p.MAX_PAYLOAD + 24 { fail .Protocol }
+    let refresh = false
+    for event in events {
+        match event {
+            .Version { .. } => {
+                if peer.version { fail .Protocol }
+                peer.version = true
+                peer.enqueue("verack", [])?
+            },
+            .Verack => {
+                if !peer.version || peer.verack { fail .Protocol }
+                peer.verack = true
+                peer.handshake = true
+                peer.enqueue("sendheaders", [])?
+                peer.enqueue("sendcmpct", noncetake.p2p.encode_sendcmpct(true))?
+            },
+            .Ping { nonce } => {
+                if !peer.version { fail .Protocol }
+                peer.enqueue("pong", noncetake.p2p.encode_nonce(nonce))?
+            },
+            .Pong { .. } => { if !peer.version { fail .Protocol } },
+            .Header { wire, .. } => {
+                if !peer.handshake { fail .Protocol }
+                if peer.headers.len() < 16 { peer.headers.push(wire) }
+                refresh = true
+            },
+            .Inventory { items } => {
+                if !peer.handshake { fail .Protocol }
+                for item in items { if (item.kind & 0x3fffffff) == 2 { refresh = true } }
+            },
+            .GetHeaders { .. } => { peer.enqueue("headers", noncetake.p2p.encode_headers([]) catch { _ => fail Error.Protocol })? },
+            .Message { .. } => {},
+        }
+    }
+    refresh
+}
+
+pub fn Peer.close(mut peer: Peer) needs { std.sys.Net } {
+    if peer.fd >= 0 { std.sys.Net.close_quiet(move std.os.from_raw(peer.fd)) }
+    peer.fd = -1
+    peer.version = false
+    peer.verack = false
+    peer.handshake = false
+    peer.locator = .None
+    peer.tx.clear()
+    peer.headers.clear()
+    peer.decoder = noncetake.p2p.Decoder.new(peer.magic)
+}
+
+priv fn flush(mut peer: Peer) -> bool needs { std.sys.Net } {
+    if peer.tx.is_empty() { return true }
+    let fd = std.os.from_raw(peer.fd)
+    let outcome = try std.sys.Net.send_from(fd, peer.tx, 0)
+    let _ = std.os.into_raw(move fd)
+    match outcome {
+        .Ok(n) => { peer.tx.consume(n); n > 0 },
+        .Err(e) => e.kind is .WouldBlock,
+    }
+}
+
+/// Called on the owner tick. Established IO never blocks; retries are rate limited.
+/// Dial is bounded to 100 ms. Malformed peers cannot publish speculative mining work.
+pub fn Peer.tick(mut peer: Peer, locator: Option<[u8; 32]>, height: u32, unix_time: u64)
+    -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let .Some(address) = peer.address else { return false }
+    let now = std.sys.Clock.now() / 1_000_000
+    if peer.fd < 0 {
+        if now < peer.next_connect { return false }
+        peer.next_connect = now + 1000
+        let attempt = try std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 0, nsec: 100_000_000 }))
+        let .Ok(fd) = attempt else { return false }
+        let switched = try std.sys.Net.set_nonblocking(fd, true)
+        if switched.is_err() { std.sys.Net.close_quiet(move fd); return false }
+        peer.fd = std.os.into_raw(move fd)
+        peer.opened = now
+        peer.last_input = now
+        peer.last_ping = now
+        let outcome = try {
+            let encoded = peer.version_payload(height, unix_time, std.sys.Clock.now())?
+            peer.enqueue("version", encoded)?
+        }
+        if outcome.is_err() { peer.close(); return false }
+        noncetake.logging.emit(peer.log_level, "info", "p2p_connected")
+    }
+    if (!peer.handshake && now - peer.opened >= 5000) || now - peer.last_input >= 120000 {
+        peer.close()
+        noncetake.logging.emit(peer.log_level, "warn", "p2p_disconnected timeout")
+        return false
+    }
+    if !flush(mut peer) { peer.close(); return false }
+    let refresh = false
+    for _ in 0..2 {
+        let bytes = std.bytes.Bytes.with_capacity(32768)
+        let fd = std.os.from_raw(peer.fd)
+        let outcome = try std.sys.Net.recv_upto(fd, mut bytes, 32768)
+        let _ = std.os.into_raw(move fd)
+        match outcome {
+            .Ok(0) => {
+                let incomplete = (try peer.decoder.finish()).is_err()
+                peer.close()
+                noncetake.logging.emit(peer.log_level, "info", "p2p_disconnected eof")
+                return refresh || incomplete
+            },
+            .Ok(_) => {
+                peer.last_input = now
+                let was_ready = peer.handshake
+                match try peer.receive(bytes.view_of()) {
+                    .Ok(changed) => { refresh = refresh || changed },
+                    .Err(_) => { peer.close(); noncetake.logging.emit(peer.log_level, "warn", "p2p_disconnected protocol"); return true },
+                }
+                if !was_ready && peer.handshake { noncetake.logging.emit(peer.log_level, "debug", "p2p_handshake") }
+            },
+            .Err(e) => {
+                if e.kind is .WouldBlock { break }
+                peer.close()
+                noncetake.logging.emit(peer.log_level, "warn", "p2p_disconnected io")
+                return refresh
+            },
+        }
+    }
+    if peer.handshake {
+        let outcome = try {
+            if locator != peer.locator {
+                if locator is .Some(hash) {
+                    let payload = noncetake.p2p.encode_getheaders([hash], [0u8; 32]) catch { _ => fail Error.Protocol }
+                    peer.enqueue("getheaders", payload)?
+                }
+                peer.locator = locator
+            }
+            if now - peer.last_ping >= 30000 {
+                peer.enqueue("ping", noncetake.p2p.encode_nonce(now))?
+                peer.last_ping = now
+            }
+        }
+        if outcome.is_err() { peer.close(); return refresh }
+    }
+    if !flush(mut peer) { peer.close() }
+    refresh
+}

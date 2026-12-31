@@ -1,0 +1,91 @@
+namespace noncetake.runtime
+
+priv fn dashboard_state() -> State fails { noncetake.jobs.Error } {
+    State { connections: Map.new(), coordinator: noncetake.jobs.Coordinator.new(5000, 1000)?,
+        statistics: noncetake.store.Snapshot { blocks: [], accepted: 0, rejected: 0, round_shares: 0, reset_epoch: 0 } }
+}
+
+priv fn dashboard_connection() -> Connection {
+    Connection { fd: -1, http: true, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(),
+        extranonce: [], difficulty: 1.0, next_difficulty: 1.0, last_retarget: 0, opened: 0, last_input: 0,
+        jobs: Map.new(), order: [], seen: Set.new(), pending_keys: Map.new() }
+}
+
+test "test_dashboard_when_starting_returns_configuration_and_empty_statistics" {
+    provide { std.sys.MemFs } {
+        let settings = noncetake.settings.from_snapshot(config.Snapshot.new())?
+        let state = dashboard_state()?
+        for path in ["/api/config", "/api/pool", "/api/info", "/api/info/chart", "/api/client/address", "/api/client/address/chart"] {
+            let c = dashboard_connection()
+            http_request(settings, state, mut c, "GET $path HTTP/1.1")
+            let response = std.text.from_utf8_slice(c.tx.view_of())?
+            assert response.starts_with("HTTP/1.1 200 ")
+            let value = std.json.Value.parse(response.split("\r\n\r\n")[1])?
+            if path == "/api/config" { assert field(value, "name").as_str() == .Some("NonceTake") }
+            if path == "/api/pool" { assert field(value, "totalMiners").as_u64() == .Some(0) }
+            if path == "/api/info" { assert field(value, "blockData") is .List { .. } }
+        }
+    }
+}
+
+test "test_dashboard_when_core_is_unavailable_returns_503_without_claiming_connection" {
+    provide { std.sys.MemFs } {
+        let c = dashboard_connection()
+        http_request(noncetake.settings.from_snapshot(config.Snapshot.new())?, dashboard_state()?, mut c, "GET /api/network HTTP/1.1")
+        assert std.text.from_utf8_slice(c.tx.view_of())?.starts_with("HTTP/1.1 503 ")
+    }
+}
+
+test "test_dashboard_when_route_encoding_is_invalid_rejects_without_reading_files" {
+    provide { std.sys.MemFs } {
+        for path in ["/api/client/%ZZ", "/api/client/a/%00", "/api/client/a/b/c/d", "/assets/../package.blood"] {
+            let c = dashboard_connection()
+            http_request(noncetake.settings.from_snapshot(config.Snapshot.new())?, dashboard_state()?, mut c, "GET $path HTTP/1.1")
+            let response = std.text.from_utf8_slice(c.tx.view_of())?
+            assert response.starts_with("HTTP/1.1 400 ") || response.starts_with("HTTP/1.1 404 ")
+        }
+    }
+}
+
+test "test_meter_when_work_spans_slots_bounds_history_and_expires_rate" {
+    let meter = Meter {}
+    for i in 0..200 { meter_record(mut meter, 1.0, 2.0, (i + 1) * 600000, (i + 1) * 600) }
+    assert meter.samples.len() == 144 && meter_chart(meter, 120000).len() == 144
+    assert meter.best == 2.0 && meter.count == 200
+    assert meter_rate(meter, 120000000, 120000) > 0.0
+    assert meter_rate(meter, 122000000, 122000) == 0.0
+    assert share_difficulty(noncetake.bitcoin.compact_target(0x1d00ffff)?) == 1.0
+}
+
+test "test_dashboard_when_session_owns_work_returns_matching_address_and_session" {
+    provide { std.sys.MemFs } {
+        let settings = noncetake.settings.from_snapshot(config.Snapshot.new())?
+        let state = dashboard_state()?
+        state.sample_ms = 1000; state.sample_seconds = 1700000000
+        let miner = vardiff_connection()
+        miner.address = "address"; miner.worker = "address.rack/one"; miner.agent = "miner-agent"
+        meter_record(mut miner.meter, 1.0, 2.0, 500, 1700000000)
+        state.connections.insert(16, move miner)
+        let c = dashboard_connection()
+        http_request(settings, state, mut c, "GET /api/client/address/rack%2Fone/16 HTTP/1.1")
+        let text = std.text.from_utf8_slice(c.tx.view_of())?
+        assert text.starts_with("HTTP/1.1 200 ")
+        let value = std.json.Value.parse(text.split("\r\n\r\n")[1])?
+        assert field(value, "sessionId").as_str() == .Some("16")
+        assert field(value, "name").as_str() == .Some("rack/one")
+        assert field(value, "bestDifficulty").as_f64() == .Some(2.0)
+    }
+}
+
+test "test_dashboard_when_cors_is_configured_emits_only_the_validated_origin" {
+    provide { std.sys.MemFs } {
+        let settings = noncetake.settings.from_snapshot(config.Snapshot.from_pairs([("CORS_ORIGIN", "https://dashboard.example.com")], "test"))?
+        let c = dashboard_connection()
+        http_request(settings, dashboard_state()?, mut c, "OPTIONS /api/config HTTP/1.1")
+        let text = std.text.from_utf8_slice(c.tx.view_of())?
+        assert text.starts_with("HTTP/1.1 204 ") && text.contains("Access-Control-Allow-Origin: https://dashboard.example.com")
+        for origin in ["*", "https://example.com/other", "https://user:pass@example.com", "https://example.com\r\nInjected: yes"] {
+            assert (try noncetake.settings.from_snapshot(config.Snapshot.from_pairs([("CORS_ORIGIN", origin.clone())], "test"))).is_err()
+        }
+    }
+}

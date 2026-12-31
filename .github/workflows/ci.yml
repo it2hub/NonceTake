@@ -1,0 +1,46 @@
+name: Check and test source
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BLOOD_TOOLCHAIN: local
+      BLOOD_NO_VERDICT_CACHE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Prepare the pinned Blood compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends ca-certificates clang curl lld libsqlite3-dev pkg-config
+          curl --fail --location --retry 3 \
+            https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz \
+            --output "$RUNNER_TEMP/blood.tar.gz"
+          printf "%s  %s\n" 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b "$RUNNER_TEMP/blood.tar.gz" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/blood" artifacts/ci
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          echo "BLOOD_STD_STORE=$RUNNER_TEMP/blood/std-store" >> "$GITHUB_ENV"
+      - name: Check, lint and test the Blood source
+        working-directory: backend/blood
+        run: |
+          blood --db "$RUNNER_TEMP/noncetake-ci-db" check 2>&1 | tee ../../artifacts/ci/blood-check.log
+          blood --db "$RUNNER_TEMP/noncetake-ci-db" lint 2>&1 | tee ../../artifacts/ci/blood-lint.log
+          blood --db "$RUNNER_TEMP/noncetake-ci-db" test --engine native 2>&1 | tee ../../artifacts/ci/blood-tests.log
+      - name: Verify repository, controller, miner and dashboard contracts
+        run: |
+          python3 scripts/test-repository-layout.py 2>&1 | tee artifacts/ci/repository-tests.log
+          python3 tests/blood-regtest.test.py 2>&1 | tee artifacts/ci/controller-tests.log
+          python3 tests/independent-miner.test.py 2>&1 | tee artifacts/ci/miner-tests.log
+          node --test tests/web.test.mjs 2>&1 | tee artifacts/ci/web-tests.log
+      - name: Upload source verification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: noncetake-source-verification-${{ github.sha }}
+          path: artifacts/ci/*.log
+          retention-days: 14
+          if-no-files-found: warn

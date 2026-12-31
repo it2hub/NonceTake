@@ -1,0 +1,124 @@
+namespace noncetake.store
+
+priv const TEST_HASH: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+priv const TEST_UTC: str = "2026-12-30T08:00:00.123Z"
+
+priv fn seed_round(base: str, count: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(storage_path(base))?
+    defer bsqlite.Database.close(move db)
+    let params: Vec<bsqlite.OwnedVal> = [.Int(count)]
+    let _ = db.exec_params("UPDATE blood_gateway_stats SET round_shares=?1 WHERE id=1", params.view_of())?
+}
+
+test "test_record_block_when_new_hash_commits_payout_and_reset_across_disk_reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("solo-blood-store-new")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.path.join(std.r#test.TempDir.path(temp), "node.db")
+        std.sys.write_text(base, "existing Node bytes")?
+        initialize(base)?
+        seed_round(base, 17)?
+        assert record_block(base, TEST_HASH, "miner.worker", 101, 5000000000, true, TEST_UTC)?
+        let saved = snapshot(base)?
+        assert saved.accepted == 1 && saved.rejected == 0 && saved.round_shares == 0 && saved.reset_epoch == 1
+        assert saved.blocks.len() == 1
+        assert saved.blocks[0].hash == TEST_HASH && saved.blocks[0].worker == "miner.worker"
+        assert saved.blocks[0].height == 101 && saved.blocks[0].value == 5000000000 && saved.blocks[0].accepted
+        assert saved.blocks[0].utc == TEST_UTC
+        assert std.sys.Fs.read_text(base)? == "existing Node bytes"
+        initialize(base)?
+        assert snapshot(base)?.accepted == 1
+    }
+}
+
+test "test_record_block_when_hash_replayed_preserves_new_round_and_binds_hostile_worker" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("solo-blood-store-replay")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.path.join(std.r#test.TempDir.path(temp), "node.db")
+        let worker = "x'); DROP TABLE blood_gateway_blocks; --"
+        initialize(base)?
+        assert record_block(base, TEST_HASH, worker, 101, 5000000000, true, TEST_UTC)?
+        seed_round(base, 23)?
+        assert !record_block(base, TEST_HASH, worker, 101, 5000000000, true, "2026-12-30T08:01:00Z")?
+        let saved = snapshot(base)?
+        assert saved.accepted == 1 && saved.reset_epoch == 1 && saved.round_shares == 23
+        assert saved.blocks.len() == 1 && saved.blocks[0].worker == worker && saved.blocks[0].utc == TEST_UTC
+        assert (try record_block(base, TEST_HASH, "other", 101, 5000000000, true, TEST_UTC)) is .Err(.InconsistentRecord)
+        assert snapshot(base)?.accepted == 1
+    }
+}
+
+test "test_record_block_when_rejected_preserves_round_statistics" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("solo-blood-store-rejected")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.path.join(std.r#test.TempDir.path(temp), "node.db")
+        initialize(base)?
+        seed_round(base, 17)?
+        assert record_block(base, TEST_HASH, "miner.worker", 101, 5000000000, false, TEST_UTC)?
+        let saved = snapshot(base)?
+        assert saved.accepted == 0 && saved.rejected == 1 && saved.round_shares == 17 && saved.reset_epoch == 0
+        assert !saved.blocks[0].accepted
+    }
+}
+
+test "test_record_block_when_statistics_update_aborts_rolls_back_insert_and_reset_together" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("solo-blood-store-rollback")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.path.join(std.r#test.TempDir.path(temp), "node.db")
+        initialize(base)?
+        seed_round(base, 17)?
+        {
+            let db = bsqlite.Database.open_rw(storage_path(base))?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TRIGGER fail_record BEFORE UPDATE ON blood_gateway_stats BEGIN SELECT RAISE(ABORT,'injected'); END")?
+        }
+        assert (try record_block(base, TEST_HASH, "miner.worker", 101, 5000000000, true, TEST_UTC)).is_err()
+        let unchanged = snapshot(base)?
+        assert unchanged.blocks.is_empty() && unchanged.accepted == 0 && unchanged.round_shares == 17 && unchanged.reset_epoch == 0
+        {
+            let db = bsqlite.Database.open_rw(storage_path(base))?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("DROP TRIGGER fail_record")?
+        }
+        assert record_block(base, TEST_HASH, "miner.worker", 101, 5000000000, true, TEST_UTC)?
+        assert snapshot(base)?.accepted == 1
+    }
+}
+
+test "test_initialize_when_blood_path_contains_foreign_schema_rejects_without_overwrite" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("solo-blood-store-foreign")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.path.join(std.r#test.TempDir.path(temp), "node.db")
+        {
+            let db = bsqlite.Database.open_rw(storage_path(base))?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE owner(n INTEGER); INSERT INTO owner VALUES(17)")?
+        }
+        let before = std.sys.Fs.read(storage_path(base))?
+        assert (try initialize(base)) is .Err(.ForeignDatabase)
+        assert std.sys.Fs.read(storage_path(base))? == before
+        let db = bsqlite.Database.open(storage_path(base))?
+        defer bsqlite.Database.close(move db)
+        let rows = db.query("SELECT n FROM owner")?
+        assert rows.rows[0].vals[0] is .Int(17)
+    }
+}
+
+test "test_record_block_when_input_is_invalid_rejects_without_persisting_rows" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("solo-blood-store-input")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.path.join(std.r#test.TempDir.path(temp), "node.db")
+        initialize(base)?
+        assert (try record_block(base, "../candidate", "miner", 101, 5000000000, true, TEST_UTC)) is .Err(.InvalidInput)
+        assert (try record_block(base, TEST_HASH, "miner", 0, 5000000000, true, TEST_UTC)) is .Err(.InvalidInput)
+        assert (try record_block(base, TEST_HASH, "miner", 101, 2100000000000001, true, TEST_UTC)) is .Err(.InvalidInput)
+        assert (try record_block(base, TEST_HASH, "miner", 101, 5000000000, true, "not-a-timeZ")) is .Err(.InvalidInput)
+        assert (try record_block(base, TEST_HASH, "", 101, 5000000000, true, TEST_UTC)) is .Err(.InvalidInput)
+        assert snapshot(base)?.blocks.is_empty()
+    }
+}

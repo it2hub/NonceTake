@@ -1,0 +1,257 @@
+namespace noncetake.dotenv
+
+priv fn check_case(text: str, expected: Vec<(str, str)>) fails { Error } {
+    let actual = parse(text)?
+    assert actual.len() == expected.len()
+    for pair in expected {
+        assert actual.get_str(pair.0) is .Some(value) && value == pair.1
+    }
+}
+
+test "dotenv compatibility 0 empty input" {
+    check_case("", [])?
+}
+
+test "dotenv compatibility 1 empty assignments" {
+    check_case("EMPTY=\u{a}BLANK=   \u{a}HASH=# comment\u{a}", [("EMPTY", ""), ("BLANK", ""), ("HASH", "")])?
+}
+
+test "dotenv compatibility 2 inline comments without spaces" {
+    check_case("BITCOIN_RPC_PASSWORD=abc#comment\u{a}", [("BITCOIN_RPC_PASSWORD", "abc")])?
+}
+
+test "dotenv compatibility 3 unknown quoted escapes" {
+    check_case("BITCOIN_RPC_PASSWORD=\"a\\q\\t\\u0041\\\\end\"", [("BITCOIN_RPC_PASSWORD", "a\\q\\t\\u0041\\\\end")])?
+}
+
+test "dotenv compatibility 4 quoted tab escape remains literal" {
+    check_case("BITCOIN_RPC_PASSWORD=\"ab\\tcd\"", [("BITCOIN_RPC_PASSWORD", "ab\\tcd")])?
+}
+
+test "dotenv compatibility 5 quoted lowercase Windows cookie path" {
+    check_case("BITCOIN_RPC_COOKIEFILE=\"C:\\users\\btc\\.cookie\"", [("BITCOIN_RPC_COOKIEFILE", "C:\\users\\btc\\.cookie")])?
+}
+
+test "dotenv compatibility 6 unquoted Windows paths" {
+    check_case("BITCOIN_RPC_COOKIEFILE=C:\\Users\\miner\\.cookie", [("BITCOIN_RPC_COOKIEFILE", "C:\\Users\\miner\\.cookie")])?
+}
+
+test "dotenv compatibility 7 quoted Windows paths" {
+    check_case("BITCOIN_RPC_COOKIEFILE=\"C:\\Users\\miner\\.cookie\"", [("BITCOIN_RPC_COOKIEFILE", "C:\\Users\\miner\\.cookie")])?
+}
+
+test "dotenv compatibility 8 export prefix" {
+    check_case("export A=one\u{a}export\u{9}B = two\u{a}EXPORT=three\u{a}export =four\u{a}", [("A", "one"), ("B", "two"), ("EXPORT", "three"), ("export", "four")])?
+}
+
+test "dotenv compatibility 9 key spellings" {
+    check_case("A.B=dot\u{a}A-B=dash\u{a}9_KEY=digit\u{a}p2p_fast_peer_uuid=id\u{a}", [("A.B", "dot"), ("A-B", "dash"), ("9_KEY", "digit"), ("p2p_fast_peer_uuid", "id")])?
+}
+
+test "dotenv compatibility 10 colon separator" {
+    check_case("A: one\u{a}B:\u{9}two\u{a}C:no\u{a}D : no\u{a}", [("A", "one"), ("B", "two")])?
+}
+
+test "dotenv compatibility 11 invalid lines skipped" {
+    check_case("NOT A KEY=bad\u{a}=missing\u{a}just words\u{a}GOOD=yes\u{a}", [("GOOD", "yes")])?
+}
+
+test "dotenv compatibility 12 invalid Unicode keys are skipped without slicing a character" {
+    check_case("💥💥=ignored\u{a}API_PORT=4444\u{a}", [("API_PORT", "4444")])?
+}
+
+test "dotenv compatibility 13 comments and whitespace" {
+    check_case(" # ignored\u{a}A =   one   # tail\u{a}B=two#tail\u{a}C=   \u{a}", [("A", "one"), ("B", "two"), ("C", "")])?
+}
+
+test "dotenv compatibility 14 CRLF and lone CR" {
+    check_case("A=one\u{d}\u{a}B=two\u{d}C=three\u{a}", [("A", "one"), ("B", "two"), ("C", "three")])?
+}
+
+test "dotenv compatibility 15 BOM and Unicode whitespace" {
+    check_case("﻿A=one\u{a} B =　two \u{a}", [("A", "one"), ("B", "two")])?
+}
+
+test "dotenv compatibility 16 Unicode values" {
+    check_case("KEY=密码值😀#comment\u{a}SINGLE='路径/矿机'\u{a}", [("KEY", "密码值😀"), ("SINGLE", "路径/矿机")])?
+}
+
+test "dotenv compatibility 17 duplicate key last wins" {
+    check_case("A=one\u{a}B=two\u{a}A=three\u{a}", [("A", "three"), ("B", "two")])?
+}
+
+test "dotenv compatibility 18 single quotes preserve escape sequences" {
+    check_case("A='a\\n\\r\\t\\q\\\\'", [("A", "a\\n\\r\\t\\q\\\\")])?
+}
+
+test "dotenv compatibility 19 double quotes expand only newline and carriage return" {
+    check_case("A=\"a\\n\\r\\t\\q\\\\\"", [("A", "a\u{a}\u{d}\\t\\q\\\\")])?
+}
+
+test "dotenv compatibility 20 backticks preserve escape sequences" {
+    check_case("A=`a\\n#inside`\u{a}", [("A", "a\\n#inside")])?
+}
+
+test "dotenv compatibility 21 multiline single quotes" {
+    check_case("A='first\u{a}second'\u{a}B=last\u{a}", [("A", "first\u{a}second"), ("B", "last")])?
+}
+
+test "dotenv compatibility 22 multiline double quotes" {
+    check_case("A=\"first\u{a}second\"\u{a}B=last\u{a}", [("A", "first\u{a}second"), ("B", "last")])?
+}
+
+test "dotenv compatibility 23 multiline backticks" {
+    check_case("A=`first\u{a}second`\u{a}B=last\u{a}", [("A", "first\u{a}second"), ("B", "last")])?
+}
+
+test "dotenv compatibility 24 unclosed quotes fall back to unquoted" {
+    check_case("A=\"unfinished\u{a}B=good\u{a}", [("A", "\"unfinished"), ("B", "good")])?
+}
+
+test "dotenv compatibility 25 trailing junk falls back to unquoted" {
+    check_case("A=\"closed\" trailing text\u{a}B=good\u{a}", [("A", "\"closed\" trailing text"), ("B", "good")])?
+}
+
+test "dotenv compatibility 26 quoted comments are literal" {
+    check_case("A=\"a#b\"#tail\u{a}B='x#y' #tail\u{a}", [("A", "a#b"), ("B", "x#y")])?
+}
+
+test "dotenv compatibility 27 escaped closing quotes are retained" {
+    check_case("A=\"a\\\"b\"", [("A", "a\\\"b")])?
+}
+
+test "dotenv compatibility 28 equals and colon inside values" {
+    check_case("A=a=b:c\u{a}B=\"x=y:z\"\u{a}", [("A", "a=b:c"), ("B", "x=y:z")])?
+}
+
+test "dotenv compatibility 29 empty quoted values" {
+    check_case("A=\"\"\u{a}B=''\u{a}C=``\u{a}", [("A", ""), ("B", ""), ("C", "")])?
+}
+
+test "dotenv compatibility 30 no interpolation" {
+    check_case("A=$$$$HOME\u{a}B=$$$${HOME}\u{a}C=$$(echo hi)\u{a}", [("A", "$$$$HOME"), ("B", "$$$${HOME}"), ("C", "$$(echo hi)")])?
+}
+
+test "dotenv compatibility 31 NUL byte is preserved" {
+    check_case("A=a\u{0}b\u{a}", [("A", "a\u{0}b")])?
+}
+
+test "dotenv compatibility 32 ASCII non-JavaScript whitespace is preserved" {
+    check_case("A=value\u{a}", [("A", "value")])?
+}
+
+test "dotenv compatibility 33 Unicode line separators in unquoted values" {
+    check_case("A=first\u{2028}second\u{2029}third\u{a}B=last\u{a}", [("A", "first\u{2028}second\u{2029}third"), ("B", "last")])?
+}
+
+test "dotenv compatibility 34 quotes across Unicode line separators" {
+    check_case("A=\"first\u{2028}second\"\u{a}", [("A", "first\u{2028}second")])?
+}
+
+test "dotenv compatibility 35 quoted suffix after Unicode separator" {
+    check_case("A=first\u{2028}\"second\"\u{a}", [("A", "first\u{2028}second")])?
+}
+
+test "dotenv compatibility 36 separators are regex line anchors" {
+    check_case("A=one\u{2028}B=two\u{2029}C=three\u{a}", [("A", "one\u{2028}B=two\u{2029}C=three")])?
+}
+
+test "dotenv compatibility 37 assignment whitespace may cross lines" {
+    check_case("A\u{a}=one\u{a}B=\u{a}\"two\"\u{a}C:\u{a}three\u{a}", [("A", "one"), ("B", "two"), ("C", "three")])?
+}
+
+test "dotenv compatibility 38 export whitespace may cross lines" {
+    check_case("export\u{a}A=one\u{a}export\u{a}=two\u{a}", [("A", "one"), ("export", "two")])?
+}
+
+test "dotenv compatibility 39 proto setter is not an environment entry" {
+    check_case("__proto__=ignored\u{a}constructor=kept\u{a}toString=kept\u{a}", [("constructor", "kept"), ("toString", "kept")])?
+}
+
+test "dotenv compatibility 40 long input avoids small-input branch assumptions" {
+    check_case("PADDING=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u{a}KEY=value#tail\u{a}", [("PADDING", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), ("KEY", "value")])?
+}
+
+test "dotenv compatibility 41 quoted 39 tail \"\"" {
+    check_case("KEY='a\\'b'\u{a}", [("KEY", "a\\'b")])?
+}
+
+test "dotenv compatibility 42 quoted 39 tail \"#comment\"" {
+    check_case("KEY='a\\'b'#comment\u{a}", [("KEY", "a\\'b")])?
+}
+
+test "dotenv compatibility 43 quoted 39 tail \" #comment\"" {
+    check_case("KEY='a\\'b' #comment\u{a}", [("KEY", "a\\'b")])?
+}
+
+test "dotenv compatibility 44 quoted 39 tail \" trailing\"" {
+    check_case("KEY='a\\'b' trailing\u{a}", [("KEY", "'a\\'b' trailing")])?
+}
+
+test "dotenv compatibility 45 quoted 39 tail \"\\t\"" {
+    check_case("KEY='a\\'b'\u{9}\u{a}", [("KEY", "a\\'b")])?
+}
+
+test "dotenv compatibility 46 quoted 39 tail \"\\nNEXT=next\"" {
+    check_case("KEY='a\\'b'\u{a}NEXT=next\u{a}", [("KEY", "a\\'b"), ("NEXT", "next")])?
+}
+
+test "dotenv compatibility 47 escaped final 39" {
+    check_case("KEY='body\\'\u{a}NEXT=ok\u{a}", [("KEY", "body\\"), ("NEXT", "ok")])?
+}
+
+test "dotenv compatibility 48 quoted 34 tail \"\"" {
+    check_case("KEY=\"a\\\"b\"\u{a}", [("KEY", "a\\\"b")])?
+}
+
+test "dotenv compatibility 49 quoted 34 tail \"#comment\"" {
+    check_case("KEY=\"a\\\"b\"#comment\u{a}", [("KEY", "a\\\"b")])?
+}
+
+test "dotenv compatibility 50 quoted 34 tail \" #comment\"" {
+    check_case("KEY=\"a\\\"b\" #comment\u{a}", [("KEY", "a\\\"b")])?
+}
+
+test "dotenv compatibility 51 quoted 34 tail \" trailing\"" {
+    check_case("KEY=\"a\\\"b\" trailing\u{a}", [("KEY", "\"a\\\"b\" trailing")])?
+}
+
+test "dotenv compatibility 52 quoted 34 tail \"\\t\"" {
+    check_case("KEY=\"a\\\"b\"\u{9}\u{a}", [("KEY", "a\\\"b")])?
+}
+
+test "dotenv compatibility 53 quoted 34 tail \"\\nNEXT=next\"" {
+    check_case("KEY=\"a\\\"b\"\u{a}NEXT=next\u{a}", [("KEY", "a\\\"b"), ("NEXT", "next")])?
+}
+
+test "dotenv compatibility 54 escaped final 34" {
+    check_case("KEY=\"body\\\"\u{a}NEXT=ok\u{a}", [("KEY", "body\\"), ("NEXT", "ok")])?
+}
+
+test "dotenv compatibility 55 quoted 96 tail \"\"" {
+    check_case("KEY=`a\\`b`\u{a}", [("KEY", "a\\`b")])?
+}
+
+test "dotenv compatibility 56 quoted 96 tail \"#comment\"" {
+    check_case("KEY=`a\\`b`#comment\u{a}", [("KEY", "a\\`b")])?
+}
+
+test "dotenv compatibility 57 quoted 96 tail \" #comment\"" {
+    check_case("KEY=`a\\`b` #comment\u{a}", [("KEY", "a\\`b")])?
+}
+
+test "dotenv compatibility 58 quoted 96 tail \" trailing\"" {
+    check_case("KEY=`a\\`b` trailing\u{a}", [("KEY", "`a\\`b` trailing")])?
+}
+
+test "dotenv compatibility 59 quoted 96 tail \"\\t\"" {
+    check_case("KEY=`a\\`b`\u{9}\u{a}", [("KEY", "a\\`b")])?
+}
+
+test "dotenv compatibility 60 quoted 96 tail \"\\nNEXT=next\"" {
+    check_case("KEY=`a\\`b`\u{a}NEXT=next\u{a}", [("KEY", "a\\`b"), ("NEXT", "next")])?
+}
+
+test "dotenv compatibility 61 escaped final 96" {
+    check_case("KEY=`body\\`\u{a}NEXT=ok\u{a}", [("KEY", "body\\"), ("NEXT", "ok")])?
+}

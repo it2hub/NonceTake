@@ -1,0 +1,140 @@
+namespace noncetake.runtime
+
+@derive(std.Json)
+priv struct Sample { label: str, data: f64 }
+priv struct WorkSample { slot: u64, label: str, work: f64 }
+priv struct Meter { samples: Vec<WorkSample> = [], started: u64 = 0, best: f64 = 0.0, count: u64 = 0, updated: str = "" }
+
+priv fn finite(value: f64) -> f64 { if std.f64.is_finite(value) && value > 0.0 { value } else { 0.0 } }
+
+priv fn meter_record(mut meter: Meter, assigned: f64, best: f64, milliseconds: u64, seconds: u64) {
+    let slot = seconds / 600
+    let utc = std.time.format_rfc3339(std.time.Timestamp { ns: (slot * 600 * 1_000_000_000).to_i64() })
+    if meter.samples.is_empty() && meter.started == 0 { meter.started = milliseconds }
+    if !meter.samples.is_empty() && meter.samples[meter.samples.len() - 1].slot == slot {
+        meter.samples[meter.samples.len() - 1].work += finite(assigned)
+    } else {
+        meter.samples.push(WorkSample { slot, label: utc, work: finite(assigned) })
+        if meter.samples.len() > 144 { meter.samples = meter.samples.slice(meter.samples.len() - 144, meter.samples.len()) }
+    }
+    meter.best = std.num.max(meter.best, finite(best))
+    if meter.count < std.u64.MAX { meter.count += 1 }
+    meter.updated = std.time.format_rfc3339(std.time.Timestamp { ns: (seconds * 1_000_000_000).to_i64() })
+}
+
+priv fn meter_rate(meter: Meter, milliseconds: u64, seconds: u64) -> f64 {
+    let work = 0.0
+    for sample in meter.samples { if sample.slot <= seconds / 600 && seconds / 600 - sample.slot < 2 { work += sample.work } }
+    let elapsed = if milliseconds >= meter.started { milliseconds - meter.started } else { 0 }
+    finite(work * 4294967296000.0 / std.num.clamp(elapsed, 1000, 1200000).to_f64())
+}
+
+priv fn meter_chart(meter: Meter, seconds: u64) -> Vec<Sample> {
+    let output: Vec<Sample> = []
+    for sample in meter.samples {
+        if sample.slot <= seconds / 600 && seconds / 600 - sample.slot < 144 {
+            output.push(Sample { label: sample.label.clone(), data: finite(sample.work * 4294967296.0 / 600.0) })
+        }
+    }
+    output
+}
+
+priv fn share_difficulty(hash: [u8; 32]) -> f64 {
+    let value: f64 = 0.0
+    let one: f64 = 65535.0
+    for _ in 0..26 { one *= 256.0 }
+    let i: u64 = 32
+    while i > 0 { i -= 1; value = value * 256.0 + hash[i].to_f64() }
+    if value <= 0.0 { std.f64.MAX } else { finite(one / value) }
+}
+
+priv fn worker_name(worker: str) -> str {
+    let dot = worker.find(".") catch { std.NotFound {} => return "" }
+    worker[dot + 1..worker.len()].clone()
+}
+
+priv fn block_json(block: noncetake.store.Block) -> str {
+    let address = block.worker.split(".")[0].clone()
+    let status = if block.accepted { "accepted" } else { "rejected" }
+    "{\"hash\":${json_string(block.hash)},\"worker\":${json_string(block.worker)},\"workerName\":${json_string(worker_name(block.worker))},\"minerAddress\":${json_string(address)},\"height\":${block.height},\"reward\":${block.value},\"rewardSatoshis\":${block.value},\"status\":${json_string(status)},\"confirmations\":null,\"createdAt\":${json_string(block.utc)}}"
+}
+
+priv fn connection_json(token: u64, c: Connection, milliseconds: u64, seconds: u64, with_chart: bool) -> str {
+    let samples = if with_chart { std.json.encode(meter_chart(c.meter, seconds)) } else { "[]" }
+    "{\"sessionId\":${json_string(std.text.show(token))},\"name\":${json_string(worker_name(c.worker))},\"bestDifficulty\":${std.json.encode(c.meter.best)},\"hashRate\":${std.json.encode(meter_rate(c.meter, milliseconds, seconds))},\"startTime\":${json_string(c.started_utc)},\"lastSeen\":${json_string(c.last_seen_utc)},\"chartData\":${samples}}"
+}
+
+priv fn dashboard_reply(settings: noncetake.settings.Settings, state: State, mut c: Connection, path: str) -> bool {
+    let milliseconds = state.sample_ms
+    let seconds = state.sample_seconds
+    if path == "/api/config" {
+        http_reply(mut c, 200, "application/json", "{\"name\":\"NonceTake\",\"network\":${json_string(settings.network)},\"stratumPort\":${settings.stratum_port},\"stratumPublicUrl\":${json_string(settings.stratum_public_url)},\"statisticsScope\":\"process-lifetime\",\"chartSampleSeconds\":600}")
+    } else if path == "/api/network" {
+        if !state.coordinator.ready() { http_reply(mut c, 503, "application/json", "{\"error\":\"Core unavailable\",\"ready\":false}"); return true }
+        let height = if state.coordinator.core_tip() is .Some(t) { t.height } else { 0 }
+        http_reply(mut c, 200, "application/json", "{\"chain\":${json_string(settings.network)},\"blocks\":$height,\"difficulty\":${std.json.encode(state.network_difficulty)},\"networkhashps\":null,\"ready\":true}")
+    } else if path == "/api/pool" {
+        let count: u64 = 0
+        for token in state.connections.keys_view() { let item = state.connections.get_view(token) ?? continue; if !item.http && !item.worker.is_empty() { count += 1 } }
+        http_reply(mut c, 200, "application/json", "{\"totalHashRate\":${std.json.encode(meter_rate(state.meter, milliseconds, seconds))},\"totalMiners\":$count,\"blocksFound\":[${std.text.join(state.blocks, ",")}],\"ready\":${state.coordinator.ready()}}")
+    } else if path == "/api/info/chart" {
+        http_reply(mut c, 200, "application/json", std.json.encode(meter_chart(state.meter, seconds)))
+    } else if path.starts_with("/api/client/") {
+        let encoded = path[12..path.len()].clone().split("/")
+        if encoded.is_empty() || encoded.len() > 3 { http_reply(mut c, 400, "application/json", "{\"error\":\"invalid route\"}"); return true }
+        let parts: Vec<str> = []
+        for segment in encoded {
+            let decoded: str = ""
+            let outcome = try std.url.decode_component(segment, mut decoded)
+            if outcome.is_err() || decoded.is_empty() || decoded.len() > 256 || decoded.contains("\u{0}") {
+                http_reply(mut c, 400, "application/json", "{\"error\":\"invalid route\"}"); return true
+            }
+            parts.push(decoded)
+        }
+        let chart_only = parts.len() == 2 && parts[1] == "chart"
+        let rows: Vec<str> = []
+        let best = 0.0
+        let chart = Map.new<str, f64>()
+        let truncated = false
+        for token in state.connections.keys_view() {
+            let item = state.connections.get_view(token) ?? continue
+            if item.http || item.worker.is_empty() || item.address != parts[0] { continue }
+            if parts.len() >= 2 && !chart_only && worker_name(item.worker) != parts[1] { continue }
+            if parts.len() == 3 && "$token" != parts[2] { continue }
+            best = std.num.max(best, item.meter.best)
+            for sample in meter_chart(item.meter, seconds) { chart.insert(sample.label.clone(), chart.lookup(sample.label).unwrap_or(0.0) + sample.data) }
+            if rows.len() < 100 { rows.push(connection_json(token, item, milliseconds, seconds, parts.len() == 3)) } else { truncated = true }
+        }
+        let points: Vec<Sample> = []
+        for label in chart.keys_view() { points.push(Sample { label: label.clone(), data: chart.lookup(label).unwrap_or(0.0) }) }
+        let samples = std.json.encode(points)
+        if chart_only { http_reply(mut c, 200, "application/json", samples) }
+        else if parts.len() == 1 { http_reply(mut c, 200, "application/json", "{\"bestDifficulty\":${std.json.encode(best)},\"workersCount\":${rows.len()},\"workers\":[${std.text.join(rows, ",")}],\"truncated\":$truncated}") }
+        else if parts.len() == 3 { http_reply(mut c, if rows.is_empty() { 404 } else { 200 }, "application/json", if rows.is_empty() { "{\"error\":\"session not found\"}" } else { rows[0].clone() }) }
+        else { http_reply(mut c, 200, "application/json", "{\"name\":${json_string(parts[1])},\"bestDifficulty\":${std.json.encode(best)},\"chartData\":$samples}") }
+    } else { return false }
+    true
+}
+
+priv fn site_info(state: State) -> str {
+    let agents = Map.new<str, u64>()
+    let rates = Map.new<str, f64>()
+    let best = Map.new<str, f64>()
+    let scores: Vec<str> = []
+    for token in state.connections.keys_view() {
+        let item = state.connections.get_view(token) ?? continue
+        if item.http || item.worker.is_empty() { continue }
+        let agent = item.agent.clone()
+        agents.insert(agent.clone(), agents.lookup(agent).unwrap_or(0) + 1)
+        rates.insert(agent.clone(), rates.lookup(agent).unwrap_or(0.0) + meter_rate(item.meter, state.sample_ms, state.sample_seconds))
+        best.insert(agent.clone(), std.num.max(best.lookup(agent).unwrap_or(0.0), item.meter.best))
+        if scores.len() < 100 && item.meter.best > 0.0 { scores.push("{\"bestDifficulty\":${std.json.encode(item.meter.best)},\"bestDifficultyUserAgent\":${json_string(agent)},\"updatedAt\":${json_string(item.meter.updated)}}") }
+    }
+    let devices: Vec<str> = []
+    for agent in agents.keys_view() {
+        if devices.len() >= 100 { break }
+        devices.push("{\"userAgent\":${json_string(agent)},\"count\":${agents.lookup(agent).unwrap_or(0)},\"totalHashRate\":${std.json.encode(rates.lookup(agent).unwrap_or(0.0))},\"bestDifficulty\":${std.json.encode(best.lookup(agent).unwrap_or(0.0))}}")
+    }
+    let height = if state.template is .Some(t) { t.height } else { 0 }
+    "{\"runtime\":\"blood\",\"uptime\":${json_string(state.started_utc)},\"height\":$height,\"ready\":${state.coordinator.ready()},\"acceptedShares\":${state.accepted},\"rejectedShares\":${state.rejected},\"pendingCandidates\":${state.pending},\"acceptedBlocks\":${state.statistics.accepted},\"rejectedBlocks\":${state.statistics.rejected},\"resetEpoch\":${state.statistics.reset_epoch},\"longpollHints\":${state.longpoll_hints},\"longpollArmed\":${state.longpoll_armed},\"blockData\":[${std.text.join(state.blocks, ",")}],\"userAgents\":[${std.text.join(devices, ",")}],\"highScores\":[${std.text.join(scores, ",")}],\"statisticsScope\":\"process-lifetime\"}"
+}

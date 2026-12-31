@@ -1,0 +1,40 @@
+namespace noncetake.runtime
+
+priv fn vardiff_connection() -> Connection {
+    let c = dashboard_connection()
+    c.http = false; c.subscribed = true; c.worker = "address.worker"; c.difficulty = 1024.0; c.next_difficulty = 1024.0
+    c
+}
+
+test "test_retarget_when_miner_is_silent_reduces_once_per_full_window" {
+    let configured = noncetake.settings.from_snapshot(config.Snapshot.new())?.vardiff
+    let c = vardiff_connection()
+    assert !retarget(configured, mut c, 29999)
+    assert retarget(configured, mut c, 30000) && c.next_difficulty == 512.0
+    assert !retarget(configured, mut c, 30001)
+}
+
+test "test_retarget_when_burst_arrives_raises_with_configured_burst_bound" {
+    let configured = noncetake.settings.from_snapshot(config.Snapshot.new())?.vardiff
+    let c = vardiff_connection()
+    c.shares = 8; c.window_work = 8192.0
+    assert retarget(configured, mut c, 1000)
+    assert c.next_difficulty == 32768.0
+}
+
+test "test_retarget_when_within_variance_preserves_difficulty_and_resets_window" {
+    let configured = noncetake.settings.from_snapshot(config.Snapshot.new())?.vardiff
+    let c = vardiff_connection()
+    c.shares = 3; c.window_work = 3072.0
+    assert !retarget(configured, mut c, 30000)
+    assert c.next_difficulty == 1024.0 && c.shares == 0 && c.window_work == 0.0
+}
+
+test "test_retarget_when_clock_precedes_window_or_session_is_unauthorized_changes_nothing" {
+    let configured = noncetake.settings.from_snapshot(config.Snapshot.new())?.vardiff
+    let c = vardiff_connection()
+    c.last_retarget = 100
+    assert !retarget(configured, mut c, 99)
+    c.worker = ""
+    assert !retarget(configured, mut c, 60000)
+}

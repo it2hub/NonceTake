@@ -1,0 +1,367 @@
+namespace noncetake.p2p
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    WrongNetwork, InvalidMagic, InvalidCommand, InvalidPayload, TooLarge, Poisoned,
+    UnsupportedVersion, InvalidHeight, ParentMismatch, BitsMismatch, TargetMismatch,
+    InvalidTime, RequiredVersion, ObsoleteVersion, RetargetBoundary, InvalidProof,
+}
+
+pub const PROTOCOL_VERSION: u32 = 70016
+pub const MAX_PAYLOAD: u64 = 4 * 1024 * 1024
+
+@derive(Copy, Eq, Show)
+pub enum HeaderSource { Headers, Block, CompactBlock }
+
+@derive(Copy, Eq, Show)
+pub struct Inventory { pub kind: u32, pub hash: [u8; 32] }
+
+@derive(Eq, Show)
+pub struct Version {
+    pub protocol: u32
+    pub services: u64
+    pub timestamp: i64
+    pub nonce: u64
+    pub user_agent: str
+    pub start_height: i64
+    pub relay: bool
+}
+
+@derive(Eq)
+pub enum Event {
+    Header { wire: [u8; 80], source: HeaderSource },
+    Version { info: Version },
+    Verack,
+    Ping { nonce: u64 },
+    Pong { nonce: u64 },
+    Inventory { items: Vec<Inventory> },
+    GetHeaders { locators: Vec<[u8; 32]>, stop: [u8; 32] },
+    Message { command: str, payload: Vec<u8> },
+}
+
+pub fn network_magic(network: str) -> u32 fails { Error } {
+    match network {
+        "mainnet" | "bitcoin" => 0xd9b4bef9,
+        "testnet" => 0x0709110b,
+        "regtest" => 0xdab5bffa,
+        _ => fail .WrongNetwork,
+    }
+}
+
+priv fn require_bytes(bytes: [u8], at: u64, count: u64) fails { Error } {
+    if at > bytes.len() || count > bytes.len() - at { fail .InvalidPayload }
+}
+
+priv fn count_at(bytes: [u8], at: u64, maximum: u64) -> noncetake.bitcoin.Compact fails { Error } {
+    match (try noncetake.bitcoin.read_compact(bytes, at, maximum)) { .Ok(n) => n, .Err(_) => fail .InvalidPayload }
+}
+
+priv fn hash_at(bytes: [u8], at: u64) -> [u8; 32] fails { Error } {
+    require_bytes(bytes, at, 32)?
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = bytes[at + i] }
+    out
+}
+
+priv fn wire_header(bytes: [u8]) -> [u8; 80] fails { Error } {
+    if bytes.len() != 80 { fail .InvalidPayload }
+    let out: [u8; 80] = [0u8; 80]
+    for i in 0..80 { out[i] = bytes[i] }
+    out
+}
+
+priv fn read_command(bytes: [u8]) -> str fails { Error } {
+    if bytes.len() != 12 { fail .InvalidCommand }
+    let end: u64 = 12
+    for i in 0..12 {
+        if bytes[i] == 0 {
+            if end == 12 { end = i }
+        } else if end != 12 || bytes[i] < 32 || bytes[i] > 126 { fail .InvalidCommand }
+    }
+    if end == 0 { fail .InvalidCommand }
+    std.text.from_utf8_slice(bytes[0..end]) catch { std.Malformed { .. } => fail .InvalidCommand }
+}
+
+pub fn encode_message(magic: u32, command: str, payload: [u8]) -> Vec<u8> fails { Error } {
+    if command.len() == 0 || command.len() > 12 { fail .InvalidCommand }
+    if payload.len() > MAX_PAYLOAD { fail .TooLarge }
+    let out: Vec<u8> = []
+    out.push_u32_le(magic)
+    for i in 0..12 {
+        let byte: u8 = if i < command.len() { command.byte(i) } else { 0 }
+        if i < command.len() && (byte < 32 || byte > 126) { fail .InvalidCommand }
+        out.push(byte)
+    }
+    out.push_u32_le(payload.len().to_u32())
+    let checksum = noncetake.bitcoin.hash256(payload)
+    out.push_bytes(checksum[0..4])
+    out.push_bytes(payload)
+    out
+}
+
+pub fn encode_version(height: u32, unix_time: u64, nonce: u64, remote_ip: [u8; 16], remote_port: u16) -> Vec<u8> fails { Error } {
+    if height > std.i32.MAX.to_u32() || unix_time > std.i64.MAX.to_u64() { fail .InvalidHeight }
+    let out: Vec<u8> = []
+    out.push_u32_le(PROTOCOL_VERSION)
+    out.push_u64_le(1033)
+    out.push_u64_le(unix_time)
+    out.push_u64_le(9)
+    out.push_bytes(remote_ip)
+    out.push_u16_be(remote_port)
+    out.push_u64_le(9)
+    let local_ip: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 127, 0, 0, 1]
+    out.push_bytes(local_ip)
+    out.push_u16_be(0)
+    out.push_u64_le(nonce)
+    let agent = "/NonceTake:0.1.0/"
+    out.push_bytes(noncetake.bitcoin.write_compact(agent.len()))
+    out.push_str(agent)
+    out.push_u32_le(height)
+    out.push(0)
+    out
+}
+
+pub fn encode_getheaders(locators: [[u8; 32]], stop: [u8; 32]) -> Vec<u8> fails { Error } {
+    if locators.len() == 0 || locators.len() > 101 { fail .InvalidPayload }
+    let out: Vec<u8> = []
+    out.push_u32_le(PROTOCOL_VERSION)
+    out.push_bytes(noncetake.bitcoin.write_compact(locators.len()))
+    for locator in locators { out.push_bytes(locator) }
+    out.push_bytes(stop)
+    out
+}
+
+pub fn encode_headers(headers: [[u8; 80]]) -> Vec<u8> fails { Error } {
+    if headers.len() > 2000 { fail .TooLarge }
+    let out = noncetake.bitcoin.write_compact(headers.len())
+    for header in headers { out.push_bytes(header); out.push(0) }
+    out
+}
+
+pub fn encode_sendcmpct(announce: bool) -> Vec<u8> {
+    let out: Vec<u8> = [if announce { 1 } else { 0 }]
+    out.push_u64_le(2)
+    out
+}
+
+pub fn encode_nonce(nonce: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_le(nonce)
+    out
+}
+
+priv fn parse_version(payload: [u8]) -> Version fails { Error } {
+    require_bytes(payload, 0, 80)?
+    let protocol = std.bytes.load_u32_le(payload, 0)
+    if protocol < 70001 || protocol > std.i32.MAX.to_u32() { fail .UnsupportedVersion }
+    let agent = count_at(payload, 80, 256)?
+    require_bytes(payload, agent.next, agent.value + 4)?
+    let after_agent = agent.next + agent.value
+    if payload.len() - after_agent > 5 { fail .InvalidPayload }
+    let agent_text = std.text.from_utf8_lossy(payload[agent.next..after_agent])
+    let raw_height = std.bytes.load_u32_le(payload, after_agent)
+    let start_height: i64 = if raw_height <= std.i32.MAX.to_u32() { raw_height.to_i64() } else { raw_height.to_i64() - 4294967296 }
+    let raw_time = std.bytes.load_u64_le(payload, 12)
+    let timestamp: i64 = if raw_time <= std.i64.MAX.to_u64() { raw_time.to_i64() } else { -1 - (std.u64.MAX - raw_time).to_i64() }
+    let relay: bool = true
+    if payload.len() - after_agent == 5 {
+        if payload[after_agent + 4] > 1 { fail .InvalidPayload }
+        relay = payload[after_agent + 4] == 1
+    }
+    Version { protocol, services: std.bytes.load_u64_le(payload, 4), timestamp,
+        nonce: std.bytes.load_u64_le(payload, 72), user_agent: agent_text, start_height, relay }
+}
+
+priv fn parse_headers(payload: [u8]) -> Vec<Event> fails { Error } {
+    let count = count_at(payload, 0, 2000)?
+    let at = count.next
+    let previous: [u8; 32] = [0u8; 32]
+    let out: Vec<Event> = []
+    for i in 0..count.value {
+        require_bytes(payload, at, 80)?
+        let wire = wire_header(payload[at..at + 80])?
+        if i > 0 && hash_at(wire, 4)? != previous { fail .ParentMismatch }
+        previous = noncetake.bitcoin.hash256(wire)
+        at += 80
+        let tx_count = count_at(payload, at, 0)?
+        at = tx_count.next
+        out.push(.Header { wire, source: .Headers })
+    }
+    if at != payload.len() { fail .InvalidPayload }
+    out
+}
+
+priv fn parse_inventory(payload: [u8]) -> Vec<Inventory> fails { Error } {
+    let count = count_at(payload, 0, 50000)?
+    let at = count.next
+    if payload.len() - at != count.value * 36 { fail .InvalidPayload }
+    let out: Vec<Inventory> = []
+    for _ in 0..count.value {
+        out.push(Inventory { kind: std.bytes.load_u32_le(payload, at), hash: hash_at(payload, at + 4)? })
+        at += 36
+    }
+    out
+}
+
+priv fn parse_getheaders(payload: [u8]) -> Event fails { Error } {
+    require_bytes(payload, 0, 4)?
+    let count = count_at(payload, 4, 101)?
+    if count.value == 0 || payload.len() - count.next != (count.value + 1) * 32 { fail .InvalidPayload }
+    let at = count.next
+    let locators: Vec<[u8; 32]> = []
+    for _ in 0..count.value { locators.push(hash_at(payload, at)?); at += 32 }
+    .GetHeaders { locators, stop: hash_at(payload, at)? }
+}
+
+/// Bounded incremental framing. Full block bodies are never retained or checksummed.
+pub struct Decoder {
+    priv magic: u32
+    priv header: [u8; 24]
+    priv header_used: u64
+    priv command: str
+    priv payload_length: u64
+    priv payload_used: u64
+    priv payload: Vec<u8>
+    priv early: bool
+    priv poisoned: bool
+}
+
+pub fn Decoder.new(magic: u32) -> Decoder {
+    Decoder { magic, header: [0u8; 24], header_used: 0, command: "",
+        payload_length: 0, payload_used: 0, payload: [], early: false, poisoned: false }
+}
+
+/// Logical bytes buffered for the current frame; transport memory budgets must
+/// also account for reserved Vec capacity and returned event batches.
+pub fn Decoder.retained_bytes(decoder: Decoder) -> u64 { decoder.header_used + decoder.payload.len() }
+
+/// EOF is valid only between frames. An incomplete frame cannot be silently accepted.
+pub fn Decoder.finish(mut decoder: Decoder) fails { Error } {
+    if decoder.poisoned { fail .Poisoned }
+    if decoder.header_used != 0 || decoder.payload_used != 0 {
+        decoder.poisoned = true
+        fail .InvalidPayload
+    }
+}
+
+priv fn Decoder.start_payload(mut decoder: Decoder) fails { Error } {
+    if std.bytes.load_u32_le(decoder.header, 0) != decoder.magic { fail .InvalidMagic }
+    decoder.command = read_command(decoder.header[4..16])?
+    decoder.payload_length = std.bytes.load_u32_le(decoder.header, 16).to_u64()
+    if decoder.payload_length > MAX_PAYLOAD { fail .TooLarge }
+    let block = decoder.command == "block" || decoder.command == "cmpctblock"
+    if block && decoder.payload_length < 80 { fail .InvalidPayload }
+    decoder.payload_used = 0
+    decoder.early = false
+    decoder.payload = Vec.with_capacity(if block { 80 } else { decoder.payload_length })
+}
+
+priv fn Decoder.complete(mut decoder: Decoder, mut events: Vec<Event>) fails { Error } {
+    let command = decoder.command
+    let payload = decoder.payload.view_of()
+    if command == "headers" {
+        events.append_move(parse_headers(payload)?)
+    } else if command == "version" {
+        events.push(.Version { info: parse_version(payload)? })
+    } else if command == "verack" {
+        if payload.len() != 0 { fail .InvalidPayload }
+        events.push(.Verack)
+    } else if command == "ping" || command == "pong" {
+        if payload.len() != 8 { fail .InvalidPayload }
+        let nonce = std.bytes.load_u64_le(payload, 0)
+        if command == "ping" { events.push(.Ping { nonce }) } else { events.push(.Pong { nonce }) }
+    } else if command == "inv" {
+        events.push(.Inventory { items: parse_inventory(payload)? })
+    } else if command == "getheaders" {
+        events.push(parse_getheaders(payload)?)
+    } else if command != "block" && command != "cmpctblock" {
+        events.push(.Message { command: command.clone(), payload: payload.to_vec() })
+    }
+    decoder.header_used = 0
+    decoder.payload.clear()
+    decoder.payload_length = 0
+    decoder.payload_used = 0
+}
+
+pub fn Decoder.feed(mut decoder: Decoder, bytes: [u8]) -> Vec<Event> fails { Error } {
+    if decoder.poisoned { fail .Poisoned }
+    errdefer { decoder.poisoned = true }
+    let at: u64 = 0
+    let events: Vec<Event> = []
+    while at < bytes.len() {
+        if decoder.header_used < 24 {
+            let count = std.num.min<u64>(24 - decoder.header_used, bytes.len() - at)
+            for i in 0..count { decoder.header[decoder.header_used + i] = bytes[at + i] }
+            decoder.header_used += count
+            at += count
+            if decoder.header_used < 24 { continue }
+            decoder.start_payload()?
+            if decoder.payload_length == 0 { decoder.complete(mut events)?; continue }
+        }
+        let count = std.num.min<u64>(decoder.payload_length - decoder.payload_used, bytes.len() - at)
+        let block = decoder.command == "block" || decoder.command == "cmpctblock"
+        let retain = if block { std.num.min<u64>(count, 80 - decoder.payload.len()) } else { count }
+        if retain > 0 { decoder.payload.push_bytes(bytes[at..at + retain]) }
+        decoder.payload_used += count
+        at += count
+        if block && !decoder.early && decoder.payload.len() == 80 {
+            let source = if decoder.command == "block" { HeaderSource.Block } else { HeaderSource.CompactBlock }
+            events.push(.Header { wire: wire_header(decoder.payload)?, source })
+            decoder.early = true
+        }
+        if decoder.payload_used == decoder.payload_length { decoder.complete(mut events)? }
+    }
+    events
+}
+
+@derive(Eq, Show)
+pub struct ActiveTip {
+    pub hash: [u8; 32]
+    pub next_height: u32
+    pub bits: u32
+    pub target: [u8; 32]
+    pub median_time_past: u32
+    pub template_version: u32
+    pub required_mask: u32
+}
+
+@derive(Eq, Show)
+pub struct ValidatedTip {
+    pub hash: [u8; 32]
+    pub height: u32
+    pub next: ActiveTip
+    pub min_time: u32
+    pub job_time: u32
+}
+
+priv fn validate_fast_policy(wire: [u8], active: ActiveTip, now: u64, pow_limit: [u8; 32]) -> ValidatedTip fails { Error } {
+    let header = match (try noncetake.bitcoin.parse_header(wire)) { .Ok(h) => h, .Err(_) => fail .InvalidPayload }
+    if active.next_height == 0 || active.next_height == std.u32.MAX { fail .InvalidHeight }
+    if (active.next_height + 1) % 2016 == 0 { fail .RetargetBoundary }
+    if active.required_mask != 0 { fail .RequiredVersion }
+    if header.previous != active.hash { fail .ParentMismatch }
+    if header.bits != active.bits { fail .BitsMismatch }
+    if now > std.u32.MAX.to_u64() || header.time <= active.median_time_past ||
+        header.time.to_u64() > now + 7200 || header.time == std.u32.MAX { fail .InvalidTime }
+    let target = match (try noncetake.bitcoin.compact_target(header.bits)) { .Ok(t) => t, .Err(_) => fail .TargetMismatch }
+    if target != active.target || noncetake.bitcoin.target_compare(target, pow_limit) > 0 { fail .TargetMismatch }
+    let minimum: u32 = if active.next_height >= 388381 { 4 } else if active.next_height >= 363725 { 3 }
+        else if active.next_height >= 227931 { 2 } else { 0 }
+    if minimum > 0 && ((header.version & 0x80000000) != 0 || header.version < minimum) { fail .ObsoleteVersion }
+    let hash = noncetake.bitcoin.hash256(wire)
+    if !noncetake.bitcoin.hash_meets(hash, target) { fail .InvalidProof }
+    let min_time = header.time + 1
+    if min_time.to_u64() > now + 7200 { fail .InvalidTime }
+    let job_time = std.num.max<u32>(min_time, now.to_u32())
+    ValidatedTip { hash, height: active.next_height, min_time, job_time, next: ActiveTip {
+        hash, next_height: active.next_height + 1, bits: active.bits, target,
+        median_time_past: header.time, template_version: active.template_version, required_mask: 0,
+    } }
+}
+
+/// Only the mainnet production policy can speculate; test helpers never enter configuration.
+pub fn validate_fast(wire: [u8], active: ActiveTip, network: str, now: u64) -> ValidatedTip fails { Error } {
+    if network != "mainnet" && network != "bitcoin" { fail .WrongNetwork }
+    let pow_limit = match (try noncetake.bitcoin.compact_target(0x1d00ffff)) { .Ok(t) => t, .Err(_) => fail .TargetMismatch }
+    validate_fast_policy(wire, active, now, pow_limit)?
+}

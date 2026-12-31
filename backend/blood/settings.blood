@@ -1,0 +1,395 @@
+namespace noncetake.settings
+
+/// Values are deliberately absent from diagnostics: RPC credentials and management UUIDs are secrets.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidJson,
+    JsonObjectRequired,
+    InvalidName,
+    InvalidScalar { key: str },
+    InvalidSetting { key: str },
+    Unsupported { key: str },
+    InvalidDotenv,
+    ReadConfig,
+}
+
+pub struct VarDiff {
+    pub minimum: f64
+    pub maximum: f64
+    pub initial: f64
+    pub target_per_minute: f64
+    pub retarget_interval_seconds: f64
+    pub retarget_share_burst: u64
+    pub variance_percent: f64
+    pub retarget_smoothing: f64
+    pub max_step_up: f64
+    pub max_step_up_burst: f64
+    pub max_step_down: f64
+}
+
+/// No Show implementation: this object owns authentication material.
+pub struct Settings {
+    pub network: str
+    pub api_host: str
+    pub api_port: u16
+    pub stratum_host: str
+    pub stratum_port: u16
+    pub stratum_public_url: str
+    pub max_connections: u64
+    pub rpc_url: str
+    pub rpc_port: u16
+    pub rpc_user: str
+    pub rpc_password: str
+    pub rpc_cookiefile: str
+    pub rpc_timeout_ms: u64
+    pub longpoll_timeout_ms: u64
+    pub failure_grace_ms: u64
+    pub gbt_event_min_interval_ms: u64
+    pub p2p_fast_peer: str
+    pub p2p_peer_uuid: str
+    pub p2p_data_dir: str
+    pub p2p_fast_timeout_ms: u64
+    pub extranonce1_bytes: u64
+    pub extranonce2_bytes: u64
+    pub database_path: str
+    pub block_submit_data_dir: str
+    pub block_submit_retry_delay_ms: u64
+    pub block_submit_shutdown_timeout_ms: u64
+    pub pool_identifier: str
+    pub log_level: str
+    pub cors_origin: str
+    pub vardiff: VarDiff
+}
+
+priv const ENV_KEYS: [str; 46] = [
+    "NONCETAKE_CONFIG", "SOLO_POOL_CONFIG", "NETWORK", "API_HOST", "API_PORT", "STRATUM_HOST", "STRATUM_PORT",
+    "STRATUM_PUBLIC_URL", "STRATUM_MAX_CONNECTIONS", "BITCOIN_RPC_URL", "BITCOIN_RPC_PORT",
+    "BITCOIN_RPC_USER", "BITCOIN_RPC_PASSWORD", "BITCOIN_RPC_COOKIEFILE", "BITCOIN_RPC_TIMEOUT",
+    "BITCOIN_LONGPOLL_TIMEOUT_MS", "BITCOIN_RPC_FAILURE_GRACE_MS", "BITCOIN_GBT_EVENT_MIN_INTERVAL_MS",
+    "BITCOIN_P2P_FAST_PEER", "BITCOIN_P2P_FAST_PEERS", "P2P_FAST_PEER_UUID", "p2p_fast_peer_uuid",
+    "P2P_FAST_DATA_DIR", "BITCOIN_P2P_FAST_JOB_TIMEOUT_MS", "EXTRANONCE1_BYTES", "EXTRANONCE2_BYTES",
+    "DATABASE_PATH", "BLOCK_SUBMIT_DATA_DIR", "POOL_IDENTIFIER", "LOG_LEVEL", "CORS_ORIGIN",
+    "DIFFICULTY_MIN", "DIFFICULTY_MAX", "DIFFICULTY_DEFAULT", "DIFFICULTY_TARGET_SHARES_PER_MINUTE",
+    "DIFFICULTY_RETARGET_INTERVAL_SECONDS", "DIFFICULTY_RETARGET_SHARE_BURST", "DIFFICULTY_VARIANCE_PERCENT",
+    "DIFFICULTY_RETARGET_SMOOTHING", "DIFFICULTY_MAX_STEP_UP", "DIFFICULTY_MAX_STEP_UP_BURST",
+    "DIFFICULTY_MAX_STEP_DOWN", "BITCOIN_ZMQ_HASHBLOCK_URL", "BITCOIN_ZMQ_HOST",
+    "BLOCK_SUBMIT_RETRY_DELAY_MS", "BLOCK_SUBMIT_SHUTDOWN_TIMEOUT_MS",
+]
+
+priv fn raw(s: config.Snapshot, key: str, fallback: str) -> str {
+    if s.get_str(key) is .Some(value) { value.to_owned() } else { fallback.clone() }
+}
+
+priv fn alias(s: config.Snapshot, first: str, second: str) -> str {
+    if s.contains(first) { raw(s, first, "") } else { raw(s, second, "") }
+}
+
+priv fn nonempty(s: config.Snapshot, key: str, fallback: str) -> str {
+    let value = raw(s, key, "")
+    if value.is_empty() { fallback.clone() } else { value }
+}
+
+priv fn js_whitespace(c: std.text.Char) -> bool {
+    (std.text.is_whitespace(c) && c != 0x85) || c == 0xfeff
+}
+
+priv fn trim_js(input: str) -> str {
+    let at: u64 = 0
+    let first: u64 = input.len()
+    let last: u64 = 0
+    for c in input.chars() {
+        let width = std.text.from_scalar(c).len()
+        if !js_whitespace(c) {
+            if first == input.len() { first = at }
+            last = at + width
+        }
+        at += width
+    }
+    if last == 0 { "" } else { input[first..last].clone() }
+}
+
+priv fn setting_name(key: str) -> bool {
+    if key == "p2p_fast_peer_uuid" { return true }
+    if key.is_empty() || key.byte(0) < 'A' || key.byte(0) > 'Z' { return false }
+    let bytes: [u8] = key
+    for byte in bytes {
+        if !((byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '_') { return false }
+    }
+    true
+}
+
+/// Keep the standard library's shortest round-trip digits, selecting the same decimal layout as
+/// JavaScript String(number). JSON numbers were converted this way by the original loader.
+priv fn scalar_number(number: f64) -> str fails { Error } {
+    if number == 0.0 { return "0" }
+    let encoded = std.json.encode(number)
+    let negative = encoded.starts_with("-")
+    let unsigned = if negative { encoded[1..encoded.len()].clone() } else { encoded.clone() }
+    let parts = unsigned.split("e")
+    let mantissa = parts[0].clone()
+    let exponent: i64 = if parts.len() == 2 {
+        std.num.parse_i64(parts[1]) catch {
+            std.Malformed { .. } => fail .InvalidJson,
+            std.Overflow {} => fail .InvalidJson,
+        }
+    } else { 0 }
+    let decimal = mantissa.split(".")
+    let point = decimal[0].len().to_i64() + exponent
+    let digits = mantissa.replace(".", "")
+    while digits.len() > 1 && digits.starts_with("0") {
+        digits = digits[1..digits.len()].clone()
+        point -= 1
+    }
+    while digits.len() > 1 && digits.ends_with("0") {
+        digits = digits[0..digits.len() - 1].clone()
+    }
+    let out: str = if negative { "-" } else { "" }
+    if point > 0 && point <= 21 {
+        let whole = point.to_u64()
+        if whole >= digits.len() {
+            out.push(digits)
+            out.push(std.text.repeat("0", whole - digits.len()))
+        } else {
+            out.push(digits[0..whole])
+            out.push(".")
+            out.push(digits[whole..digits.len()])
+        }
+    } else if point <= 0 && point > -6 {
+        out.push("0.")
+        out.push(std.text.repeat("0", (-point).to_u64()))
+        out.push(digits)
+    } else {
+        out.push(digits[0..1])
+        if digits.len() > 1 {
+            out.push(".")
+            out.push(digits[1..digits.len()])
+        }
+        out.push("e")
+        if point >= 1 { out.push("+") }
+        out.push_i64(point - 1)
+    }
+    out
+}
+
+priv fn json_snapshot(text: str) -> config.Snapshot fails { Error } {
+    let input = if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text.clone() }
+    let doc = std.json.Value.parse(input) catch { std.json.Bad { .. } => fail .InvalidJson }
+    let .Object { keys, values: _ } = doc else { fail .JsonObjectRequired }
+    let pairs: Vec<(str, str)> = []
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if key == "_comment" { continue }
+        if !setting_name(key) { fail .InvalidName }
+        // JSON.parse uses the last member when a key is repeated. Validate that winning value.
+        let .Some(value) = doc.get_view(key) else { fail .InvalidJson }
+        let scalar: str = match value {
+            .Str { value: scalar_text } => scalar_text.clone(),
+            .Bool { value: boolean } => if boolean { "true" } else { "false" },
+            .Number { .. } => {
+                let .Some(number) = value.as_f64() else { fail .InvalidScalar { key: key.clone() } }
+                scalar_number(number)?
+            },
+            .Null | .List { .. } | .Object { .. } => fail .InvalidScalar { key: key.clone() },
+        }
+        pairs.push((key.clone(), scalar))
+    }
+    config.Snapshot.from_pairs(move pairs, "json")
+}
+
+/// Pure layer conversion. Environment, then dotenv, then JSON; presence always wins over truthiness.
+pub fn from_sources(env: config.Snapshot, dotenv: str, json: Option<str>) -> Settings fails { Error } {
+    let file = if json is .Some(text) { json_snapshot(text)? } else { config.Snapshot.new() }
+    let dot = noncetake.dotenv.parse(dotenv) catch { noncetake.dotenv.Error.Malformed => fail .InvalidDotenv }
+    let merged = config.Snapshot.merge(move file, move dot)
+    from_snapshot(config.Snapshot.merge(move merged, env.clone()))?
+}
+
+priv fn number(s: config.Snapshot, key: str, fallback: f64) -> f64 fails { Error } {
+    if !s.contains(key) { return fallback }
+    let text = trim_js(raw(s, key, ""))
+    if text.is_empty() { return 0.0 }
+    let value = std.num.parse_f64(text) catch { std.Malformed { .. } => fail .InvalidSetting { key: key.clone() } }
+    if !std.f64.is_finite(value) { fail .InvalidSetting { key: key.clone() } }
+    value
+}
+
+priv fn optional_integer(s: config.Snapshot, key: str, fallback: u64, lo: u64, hi: u64) -> u64 fails { Error } {
+    if raw(s, key, "").is_empty() { return fallback }
+    integer(s, key, fallback, lo, hi)?
+}
+
+priv fn integer(s: config.Snapshot, key: str, fallback: u64, lo: u64, hi: u64) -> u64 fails { Error } {
+    let value = number(s, key, fallback.to_f64())?
+    if value < lo.to_f64() || value > hi.to_f64() { fail .InvalidSetting { key: key.clone() } }
+    let result = value.to_u64()
+    if result.to_f64() != value { fail .InvalidSetting { key: key.clone() } }
+    result
+}
+
+priv fn positive(s: config.Snapshot, key: str, fallback: f64) -> f64 fails { Error } {
+    let value = number(s, key, fallback)?
+    if value <= 0.0 { fail .InvalidSetting { key: key.clone() } }
+    value
+}
+
+priv fn bounded(s: config.Snapshot, key: str, fallback: f64, lo: f64, hi: f64) -> f64 {
+    // Optional retarget knobs historically fall back for malformed values, and clamp finite values.
+    let value = if trim_js(raw(s, key, "")).is_empty() { fallback } else {
+        match try number(s, key, fallback) { .Ok(value) => value, .Err(_) => fallback }
+    }
+    std.num.clamp(value, lo, hi)
+}
+
+priv fn vardiff(s: config.Snapshot) -> VarDiff fails { Error } {
+    let minimum = std.num.clamp(positive(s, "DIFFICULTY_MIN", 0.00001)?, 0.00001, 1e12)
+    let maximum = std.num.clamp(positive(s, "DIFFICULTY_MAX", 1e12)?, minimum, 1e12)
+    let max_step_up = bounded(s, "DIFFICULTY_MAX_STEP_UP", 2.0, 1.1, 100.0)
+    VarDiff {
+        minimum, maximum,
+        initial: std.num.clamp(positive(s, "DIFFICULTY_DEFAULT", 16384.0)?, minimum, maximum),
+        target_per_minute: std.num.clamp(positive(s, "DIFFICULTY_TARGET_SHARES_PER_MINUTE", 6.0)?, 0.05, 1200.0),
+        retarget_interval_seconds: bounded(s, "DIFFICULTY_RETARGET_INTERVAL_SECONDS", 30.0, 1.0, 86400.0),
+        retarget_share_burst: bounded(s, "DIFFICULTY_RETARGET_SHARE_BURST", 8.0, 2.0, 10000.0).to_u64(),
+        variance_percent: bounded(s, "DIFFICULTY_VARIANCE_PERCENT", 30.0, 0.0, 90.0),
+        retarget_smoothing: bounded(s, "DIFFICULTY_RETARGET_SMOOTHING", 0.25, 0.05, 1.0),
+        max_step_up,
+        max_step_up_burst: bounded(s, "DIFFICULTY_MAX_STEP_UP_BURST", 32.0, max_step_up, 1000.0),
+        max_step_down: bounded(s, "DIFFICULTY_MAX_STEP_DOWN", 0.5, 0.05, 0.95),
+    }
+}
+
+priv fn canonical_uuid(hex: str) -> str fails { Error } {
+    if hex.len() != 32 { fail .InvalidSetting { key: "P2P_FAST_PEER_UUID" } }
+    let text = "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+    let uuid = std.Uuid.parse(text) catch { std.Malformed { .. } => fail .InvalidSetting { key: "P2P_FAST_PEER_UUID" } }
+    std.text.show(uuid)
+}
+
+priv fn normalize_uuid(input: str) -> str fails { Error } {
+    let text = std.text.ascii_lower_str(trim_js(input))
+    if text.is_empty() { return "" }
+    if text.len() == 36 {
+        let uuid = std.Uuid.parse(text) catch { std.Malformed { .. } => fail .InvalidSetting { key: "P2P_FAST_PEER_UUID" } }
+        return std.text.show(uuid)
+    }
+    if text.len() == 32 { return canonical_uuid(text)? }
+    if text.len() == 38 && ((text.starts_with("{") && text.ends_with("}")) || (text.starts_with("(") && text.ends_with(")"))) {
+        return normalize_uuid(text[1..37])?
+    }
+    let compact: str = ""
+    for c in text.chars() {
+        if !std.text.is_whitespace(c) && c != 0xfeff { compact.push_char(c) }
+    }
+    if !compact.starts_with("{0x") || !compact.ends_with("}}") { fail .InvalidSetting { key: "P2P_FAST_PEER_UUID" } }
+    let inside = compact[1..compact.len() - 2].clone()
+    let components = inside.split(",")
+    if components.len() != 11 { fail .InvalidSetting { key: "P2P_FAST_PEER_UUID" } }
+    let hex: str = ""
+    for i in 0..11 {
+        let part = if i == 3 {
+            if !components[i].starts_with("{0x") { fail .InvalidSetting { key: "P2P_FAST_PEER_UUID" } }
+            components[i][1..components[i].len()].clone()
+        } else { components[i].clone() }
+        if !part.starts_with("0x") { fail .InvalidSetting { key: "P2P_FAST_PEER_UUID" } }
+        let digits = part[2..part.len()].clone()
+        if digits.starts_with("+") { digits = digits[1..digits.len()].clone() }
+        if digits.is_empty() { fail .InvalidSetting { key: "P2P_FAST_PEER_UUID" } }
+        let bytes: [u8] = digits
+        for byte in bytes {
+            if !((byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f')) { fail .InvalidSetting { key: "P2P_FAST_PEER_UUID" } }
+        }
+        while digits.len() > 1 && digits.starts_with("0") { digits = digits[1..digits.len()].clone() }
+        let width: u64 = if i == 0 { 8 } else if i < 3 { 4 } else { 2 }
+        if digits.len() > width { fail .InvalidSetting { key: "P2P_FAST_PEER_UUID" } }
+        hex.push(std.text.repeat("0", width - digits.len()))
+        hex.push(digits)
+    }
+    canonical_uuid(hex)?
+}
+
+pub fn from_snapshot(s: config.Snapshot) -> Settings fails { Error } {
+    for key in ["BITCOIN_ZMQ_HASHBLOCK_URL", "BITCOIN_ZMQ_HOST"] {
+        if !raw(s, key, "").trim().is_empty() { fail .Unsupported { key: key.clone() } }
+    }
+    let network = std.text.ascii_lower_str(trim_js(nonempty(s, "NETWORK", "mainnet")))
+    if network == "bitcoin" { network = "mainnet" }
+    if network != "mainnet" && network != "testnet" && network != "regtest" { fail .InvalidSetting { key: "NETWORK" } }
+    let rpc_url = trim_js(nonempty(s, "BITCOIN_RPC_URL", "http://127.0.0.1"))
+    let parsed = std.url.parse_view(rpc_url) catch { std.Malformed { .. } => fail .InvalidSetting { key: "BITCOIN_RPC_URL" } }
+    if std.text.eq_ignore_ascii_case(parsed.scheme, "https") { fail .Unsupported { key: "BITCOIN_RPC_URL" } }
+    if !std.text.eq_ignore_ascii_case(parsed.scheme, "http") || parsed.host.is_empty() { fail .InvalidSetting { key: "BITCOIN_RPC_URL" } }
+    let peer = alias(s, "BITCOIN_P2P_FAST_PEER", "BITCOIN_P2P_FAST_PEERS").trim()
+    if peer.contains(",") { fail .InvalidSetting { key: "BITCOIN_P2P_FAST_PEER" } }
+    let log_level = std.text.ascii_lower_str(trim_js(raw(s, "LOG_LEVEL", "info")))
+    if log_level.is_empty() { log_level = "info" }
+    if log_level != "debug" && log_level != "info" && log_level != "warn" && log_level != "error" { fail .InvalidSetting { key: "LOG_LEVEL" } }
+    let cors_origin = raw(s, "CORS_ORIGIN", "")
+    if !cors_origin.is_empty() {
+        let origin = std.url.parse_view(cors_origin) catch { _ => fail .InvalidSetting { key: "CORS_ORIGIN" } }
+        if cors_origin.contains("\r") || cors_origin.contains("\n") || origin.host.is_empty() ||
+            (origin.scheme != "http" && origin.scheme != "https") || !origin.userinfo.is_empty() ||
+            (origin.path != "" && origin.path != "/") || origin.query.is_some() || origin.fragment.is_some() || cors_origin.ends_with("/") {
+            fail .InvalidSetting { key: "CORS_ORIGIN" }
+        }
+    }
+    let database_path = nonempty(s, "DATABASE_PATH", "./DB/noncetake.sqlite")
+    let flavor: std.path.PathFlavor = if std.os.target() is .Windows { .Windows } else { .Posix }
+    let data_dir = std.path.parent_in(flavor, database_path) catch { std.NotFound {} => "." }
+    Settings {
+        network, rpc_url, log_level, database_path,
+        api_host: nonempty(s, "API_HOST", "127.0.0.1"),
+        api_port: integer(s, "API_PORT", 3334, 1, 65535)?.to_u16(),
+        stratum_host: nonempty(s, "STRATUM_HOST", "0.0.0.0"),
+        stratum_port: integer(s, "STRATUM_PORT", 3333, 1, 65535)?.to_u16(),
+        stratum_public_url: trim_js(raw(s, "STRATUM_PUBLIC_URL", "")),
+        max_connections: optional_integer(s, "STRATUM_MAX_CONNECTIONS", 10000, 1, 4294967295)?,
+        rpc_port: optional_integer(s, "BITCOIN_RPC_PORT", 8332, 1, 65535)?.to_u16(),
+        rpc_user: raw(s, "BITCOIN_RPC_USER", ""),
+        rpc_password: raw(s, "BITCOIN_RPC_PASSWORD", ""),
+        rpc_cookiefile: raw(s, "BITCOIN_RPC_COOKIEFILE", ""),
+        rpc_timeout_ms: optional_integer(s, "BITCOIN_RPC_TIMEOUT", 10000, 1000, 120000)?,
+        longpoll_timeout_ms: optional_integer(s, "BITCOIN_LONGPOLL_TIMEOUT_MS", 90000, 10000, 600000)?,
+        failure_grace_ms: optional_integer(s, "BITCOIN_RPC_FAILURE_GRACE_MS", 30000, 0, 120000)?,
+        gbt_event_min_interval_ms: optional_integer(s, "BITCOIN_GBT_EVENT_MIN_INTERVAL_MS", 250, 25, 10000)?,
+        p2p_fast_peer: peer,
+        p2p_peer_uuid: normalize_uuid(alias(s, "P2P_FAST_PEER_UUID", "p2p_fast_peer_uuid"))?,
+        p2p_data_dir: nonempty(s, "P2P_FAST_DATA_DIR", data_dir),
+        p2p_fast_timeout_ms: optional_integer(s, "BITCOIN_P2P_FAST_JOB_TIMEOUT_MS", 5000, 100, 60000)?,
+        extranonce1_bytes: integer(s, "EXTRANONCE1_BYTES", 8, 1, 8)?,
+        extranonce2_bytes: integer(s, "EXTRANONCE2_BYTES", 4, 1, 8)?,
+        block_submit_data_dir: nonempty(s, "BLOCK_SUBMIT_DATA_DIR", data_dir),
+        block_submit_retry_delay_ms: optional_integer(s, "BLOCK_SUBMIT_RETRY_DELAY_MS", 1000, 1, 60000)?,
+        block_submit_shutdown_timeout_ms: optional_integer(s, "BLOCK_SUBMIT_SHUTDOWN_TIMEOUT_MS", 20000, 1, 120000)?,
+        pool_identifier: nonempty(s, "POOL_IDENTIFIER", "NonceTake"),
+        cors_origin,
+        vardiff: vardiff(s)?,
+    }
+}
+
+/// Reads only the documented keys; no mutation of global process environment is needed.
+priv fn read_optional_dotenv(path: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .None,
+        std.sys.IoError { .. } => fail .InvalidDotenv,
+        std.Malformed { .. } => fail .InvalidDotenv,
+    }
+    .Some(text)
+}
+
+pub fn load() -> Settings needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let env = config.load_env_keys(ENV_KEYS)
+    let dotenv_path = std.sys.Env.var("DOTENV_CONFIG_PATH") ?? ".env"
+    let dotenv_file = read_optional_dotenv(dotenv_path)?
+    let dotenv_text = dotenv_file.unwrap_or("")
+    let dot = noncetake.dotenv.parse(dotenv_text) catch { noncetake.dotenv.Error.Malformed => fail .InvalidDotenv }
+    let merged = config.Snapshot.merge(move dot, env.clone())
+    let path = alias(merged, "NONCETAKE_CONFIG", "SOLO_POOL_CONFIG")
+    let file: Option<str> = if path.is_empty() { .None } else {
+        let text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => fail .ReadConfig,
+            std.Malformed { .. } => fail .ReadConfig,
+        }
+        .Some(text)
+    }
+    from_sources(env, dotenv_text, file)?
+}

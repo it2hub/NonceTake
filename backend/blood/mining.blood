@@ -1,0 +1,318 @@
+namespace noncetake.mining
+
+@derive(Copy, Eq, Show)
+pub enum Error { InvalidTemplate, InvalidJob, InvalidShare, InvalidAddress, LowDifficulty, Limit }
+
+/// Authoritative Core data validated before it can become work. Hashes use wire order.
+pub struct Template {
+    pub height: u32
+    pub previous: [u8; 32]
+    pub version: u32
+    pub required: u32
+    pub time: u32
+    pub minimum_time: u32
+    pub bits: u32
+    pub target: [u8; 32]
+    pub value: u64
+    pub transactions: Vec<Vec<u8>>
+    pub txids: Vec<[u8; 32]>
+    pub branches: Vec<[u8; 32]>
+    pub witness_commitment: Vec<u8>
+    pub longpoll_id: str
+    pub non_coinbase_weight: u64
+}
+
+/// A connection owns the immutable payout, extranonce, difficulty and version snapshot.
+pub struct Job {
+    pub template: Template
+    pub extranonce1: Vec<u8>
+    pub extranonce2_bytes: u64
+    pub coinbase1: Vec<u8>
+    pub coinbase2: Vec<u8>
+    pub share_target: [u8; 32]
+    pub version_mask: u32
+    pub difficulty: f64
+    pub identifier_omitted: bool
+}
+
+pub struct Share {
+    pub hash: [u8; 32]
+    pub header: [u8; 80]
+    pub block: Option<Vec<u8>>
+    /// Non-witness encoding, as hashed by the Stratum miner.
+    pub coinbase: Vec<u8>
+}
+
+/// Empty work extends a header already accepted by the mainnet fast policy.
+pub fn speculative(base: Template, tip: noncetake.p2p.ValidatedTip) -> Template fails { Error } {
+    if tip.height != base.height || tip.height == 0x7fffffff || base.required != 0 { fail .InvalidTemplate }
+    let next = base.clone()
+    next.height = tip.height + 1
+    next.previous = tip.hash
+    next.time = tip.job_time
+    next.minimum_time = tip.min_time
+    next.value = subsidy(next.height.to_u64(), "mainnet")?
+    next.transactions.clear(); next.txids.clear(); next.branches.clear(); next.witness_commitment.clear()
+    next.longpoll_id = ""
+    next.non_coinbase_weight = 324
+    next
+}
+
+priv fn field(value: std.json.Value, key: str) -> std.json.Value fails { Error } {
+    let .Some(item) = value.get_view(key) else { fail .InvalidTemplate }
+    item.to_owned()
+}
+
+priv fn text_field(value: std.json.Value, key: str) -> str fails { Error } {
+    let .Some(text) = field(value, key)?.as_str() else { fail .InvalidTemplate }
+    text.clone()
+}
+
+priv fn number_field(value: std.json.Value, key: str, maximum: u64) -> u64 fails { Error } {
+    let .Some(number) = field(value, key)?.as_u64() else { fail .InvalidTemplate }
+    if number > maximum { fail .InvalidTemplate }
+    number
+}
+
+priv fn optional_number(value: std.json.Value, key: str, fallback: u64, maximum: u64) -> u64 fails { Error } {
+    if value.get_view(key).is_none() { return fallback }
+    number_field(value, key, maximum)?
+}
+
+priv fn hex(text: str) -> Vec<u8> fails { Error } {
+    noncetake.bitcoin.decode_hex(text) catch { _ => fail .InvalidTemplate }
+}
+
+priv fn display_hash(text: str) -> [u8; 32] fails { Error } {
+    noncetake.bitcoin.hash_from_display(text) catch { _ => fail .InvalidTemplate }
+}
+
+priv fn hex_u32(text: str) -> u32 fails { Error } {
+    if text.len() != 8 { fail .InvalidShare }
+    let bytes = noncetake.bitcoin.decode_hex(text) catch { _ => fail .InvalidShare }
+    std.bytes.load_u32_be(bytes, 0)
+}
+
+priv fn encoded_u32(value: u32) -> str {
+    let bytes: Vec<u8> = []
+    bytes.push_u32_be(value)
+    noncetake.bitcoin.encode_hex(bytes)
+}
+
+priv fn subsidy(height: u64, network: str) -> u64 fails { Error } {
+    let interval: u64 = if network == "regtest" { 150 }
+        else if network == "mainnet" || network == "bitcoin" || network == "testnet" { 210000 }
+        else { fail .InvalidTemplate }
+    let halvings = height / interval
+    if halvings >= 64 { 0 } else { 5000000000u64 >> halvings }
+}
+
+pub fn from_template(value: std.json.Value, network: str, now_seconds: u64) -> Template fails { Error } {
+    let height = number_field(value, "height", 0x7fffffff)?
+    if height == 0 { fail .InvalidTemplate }
+    let previous = display_hash(text_field(value, "previousblockhash")?)?
+    let .Some(signed_version) = field(value, "version")?.as_i64() else { fail .InvalidTemplate }
+    if signed_version < -2147483648 || signed_version > 2147483647 { fail .InvalidTemplate }
+    let version = (if signed_version < 0 { signed_version + 4294967296 } else { signed_version }).to_u32()
+    let required = optional_number(value, "vbrequired", 0, 0xffffffff)?.to_u32()
+    if (version & required) != required { fail .InvalidTemplate }
+    let time = number_field(value, "curtime", 0xffffffff)?.to_u32()
+    let minimum_time = optional_number(value, "mintime", time.to_u64(), 0xffffffff)?.to_u32()
+    let latest = if now_seconds > std.u64.MAX - 7200 { std.u64.MAX } else { now_seconds + 7200 }
+    if minimum_time > time || time.to_u64() > latest { fail .InvalidTemplate }
+    let bits = hex_u32(text_field(value, "bits")?) catch { _ => fail .InvalidTemplate }
+    let target = noncetake.bitcoin.compact_target(bits) catch { _ => fail .InvalidTemplate }
+    if target != display_hash(text_field(value, "target")?)? { fail .InvalidTemplate }
+    let limit: [u8; 32] = [255u8; 32]
+    if network == "regtest" { limit[31] = 127 }
+    else if network == "mainnet" || network == "bitcoin" || network == "testnet" {
+        for i in 28..32 { limit[i] = 0 }
+    } else { fail .InvalidTemplate }
+    if noncetake.bitcoin.target_compare(target, limit) > 0 { fail .InvalidTemplate }
+    if value.get_view("rules") is .Some(rules) {
+        let .List { items } = rules else { fail .InvalidTemplate }
+        for i in 0..items.len() {
+            let .Some(rule) = items.get(i).as_str() else { fail .InvalidTemplate }
+            if rule.starts_with("!") && rule != "!segwit" && rule != "!csv" && rule != "!taproot" { fail .InvalidTemplate }
+        }
+    }
+    let reward = number_field(value, "coinbasevalue", noncetake.bitcoin.MAX_MONEY)?
+    let transactions: Vec<Vec<u8>> = []
+    let txids: Vec<[u8; 32]> = []
+    let witness_ids: Vec<[u8; 32]> = [[0u8; 32]]
+    let seen = std.Set.new<str>()
+    let weight: u64 = 0
+    let fees: u64 = 0
+    let witness: bool = false
+    let .List { items } = field(value, "transactions")? else { fail .InvalidTemplate }
+    if items.len() > 100000 { fail .Limit }
+    for index in 0..items.len() {
+        let item = items.get(index)
+        let data = text_field(item, "data")?
+        if data.is_empty() || data.len() > noncetake.bitcoin.MAX_BLOCK_BYTES * 2 { fail .InvalidTemplate }
+        let raw = hex(data)?
+        let tx = noncetake.bitcoin.parse_transaction(raw) catch { _ => fail .InvalidTemplate }
+        if tx.is_coinbase || tx.txid != display_hash(text_field(item, "txid")?)? ||
+            tx.wtxid != display_hash(text_field(item, "hash")?)? { fail .InvalidTemplate }
+        if !seen.insert(noncetake.bitcoin.hash_to_display(tx.txid)) { fail .InvalidTemplate }
+        if tx.weight > noncetake.bitcoin.MAX_BLOCK_BYTES - weight { fail .Limit }
+        weight += tx.weight
+        if item.get_view("weight").is_some() && number_field(item, "weight", noncetake.bitcoin.MAX_BLOCK_BYTES)? != tx.weight { fail .InvalidTemplate }
+        let fee = number_field(item, "fee", noncetake.bitcoin.MAX_MONEY)?
+        if fee > noncetake.bitcoin.MAX_MONEY - fees { fail .InvalidTemplate }
+        fees += fee
+        if item.get_view("depends") is .Some(dependencies) {
+            let .List { items: deps } = dependencies else { fail .InvalidTemplate }
+            for j in 0..deps.len() {
+                let .Some(dependency) = deps.get(j).as_u64() else { fail .InvalidTemplate }
+                if dependency == 0 || dependency > index { fail .InvalidTemplate }
+            }
+        }
+        witness = witness || tx.has_witness
+        transactions.push(move raw)
+        txids.push(tx.txid)
+        witness_ids.push(tx.wtxid)
+    }
+    let generation_value = subsidy(height, network)?
+    if generation_value > noncetake.bitcoin.MAX_MONEY - fees || reward != generation_value + fees { fail .InvalidTemplate }
+    let overhead = 4 * (80 + noncetake.bitcoin.write_compact(transactions.len() + 1).len())
+    if overhead > noncetake.bitcoin.MAX_BLOCK_BYTES - weight { fail .Limit }
+    let non_coinbase_weight = weight + overhead
+    let witness_commitment: Vec<u8> = []
+    if value.get_view("default_witness_commitment") is .Some(commitment) {
+        let .Some(script) = commitment.as_str() else { fail .InvalidTemplate }
+        witness_commitment = hex(script)?
+        if witness_commitment.len() != 38 { fail .InvalidTemplate }
+        let root = noncetake.bitcoin.merkle_root(witness_ids) catch { _ => fail .InvalidTemplate }
+        let preimage: Vec<u8> = []
+        preimage.push_bytes(root)
+        preimage.push_bytes([0u8; 32])
+        let expected: Vec<u8> = [0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed]
+        expected.push_bytes(noncetake.bitcoin.hash256(preimage))
+        if witness_commitment != expected { fail .InvalidTemplate }
+    } else if witness { fail .InvalidTemplate }
+    let longpoll_id = if value.get_view("longpollid").is_some() { text_field(value, "longpollid")? } else { "" }
+    if longpoll_id.len() > 1024 { fail .InvalidTemplate }
+    let branches = noncetake.bitcoin.coinbase_branch(txids) catch { _ => fail .InvalidTemplate }
+    Template { height: height.to_u32(), previous, version, required, time, minimum_time, bits, target,
+        value: reward, transactions, txids, branches, witness_commitment, longpoll_id, non_coinbase_weight }
+}
+
+/// Convert the exact positive IEEE-754 rational to floor(diff1 / difficulty).
+/// All operations use the pinned fixed-width integer package, rather than rounding hashes to f64.
+pub fn difficulty_target(difficulty: f64) -> [u8; 32] fails { Error } {
+    if !std.f64.is_finite(difficulty) || difficulty < 0.00001 || difficulty > 1e12 { fail .InvalidJob }
+    let representation = difficulty.to_bits()
+    let exponent = ((representation >> 52) & 2047).to_i64() - 1023
+    let significand = (representation & 0x000fffffffffffff) | 0x0010000000000000
+    let one = noncetake.bitcoin.compact_target(0x1d00ffff) catch { _ => fail .InvalidJob }
+    let numerator = uint.U256.from_le_bytes(one).to_u512().shl((52 - exponent).to_u64())
+    let (result, _) = numerator.div_rem_u256(uint.U256.from_u64(significand)) catch {
+        std.DivByZero {} => fail .InvalidJob,
+        std.Overflow {} => fail .InvalidJob,
+    }
+    result.to_le_bytes()
+}
+
+priv fn coinbase_parts(template: Template, payout: [u8], identifier: [u8], extra_bytes: u64) -> (Vec<u8>, Vec<u8>) fails { Error } {
+    let script = noncetake.bitcoin.bip34_height(template.height.to_u64()) catch { _ => fail .InvalidJob }
+    script.push_bytes(identifier)
+    if script.len() + extra_bytes > 100 { fail .InvalidJob }
+    let first: Vec<u8> = []
+    first.push_u32_le(2)
+    first.push(1)
+    first.push_bytes([0u8; 32])
+    first.push_u32_le(0xffffffff)
+    first.push_bytes(noncetake.bitcoin.write_compact(script.len() + extra_bytes))
+    first.push_bytes(script)
+    let second: Vec<u8> = []
+    second.push_u32_le(0xffffffff)
+    second.push(if template.witness_commitment.is_empty() { 1 } else { 2 })
+    second.push_u64_le(template.value)
+    second.push_bytes(noncetake.bitcoin.write_compact(payout.len()))
+    second.push_bytes(payout)
+    if !template.witness_commitment.is_empty() {
+        second.push_u64_le(0)
+        second.push_bytes(noncetake.bitcoin.write_compact(template.witness_commitment.len()))
+        second.push_bytes(template.witness_commitment)
+    }
+    second.push_u32_le(0)
+    (move first, move second)
+}
+
+priv fn coinbase_weight(first: [u8], second: [u8], extra_bytes: u64, witness: bool) -> u64 {
+    (first.len() + extra_bytes + second.len()) * 4 + if witness { 36 } else { 0 }
+}
+
+pub fn make_job(template: Template, address: str, network: str, pool_id: str, extranonce1: [u8],
+    extranonce2_bytes: u64, difficulty: f64, version_mask: u32) -> Job fails { Error } {
+    if extranonce1.len() < 1 || extranonce1.len() > 8 || extranonce2_bytes < 1 || extranonce2_bytes > 8 { fail .InvalidJob }
+    if template.non_coinbase_weight > noncetake.bitcoin.MAX_BLOCK_BYTES { fail .Limit }
+    let payout = noncetake.bitcoin.payout_script(address, network) catch { _ => fail .InvalidAddress }
+    // Address conversion also understands future witness encodings; miner admission does not.
+    if payout.len() >= 2 && payout[0] >= 0x51 && payout[0] <= 0x60 && (payout[0] != 0x51 || payout.len() != 34) { fail .InvalidAddress }
+    let extra_bytes = extranonce1.len() + extranonce2_bytes
+    let height = noncetake.bitcoin.bip34_height(template.height.to_u64()) catch { _ => fail .InvalidJob }
+    let identifier_omitted = pool_id.len() > 100 - height.len() - extra_bytes
+    let identifier: [u8] = if identifier_omitted { b"" } else { pool_id }
+    let (first, second) = coinbase_parts(template, payout, identifier, extra_bytes)?
+    if coinbase_weight(first, second, extra_bytes, !template.witness_commitment.is_empty()) > noncetake.bitcoin.MAX_BLOCK_BYTES - template.non_coinbase_weight {
+        identifier_omitted = true
+        let (short_first, short_second) = coinbase_parts(template, payout, [], extra_bytes)?
+        first = move short_first
+        second = move short_second
+    }
+    if coinbase_weight(first, second, extra_bytes, !template.witness_commitment.is_empty()) > noncetake.bitcoin.MAX_BLOCK_BYTES - template.non_coinbase_weight { fail .Limit }
+    Job { template: template.clone(), extranonce1: extranonce1.to_vec(), extranonce2_bytes,
+        coinbase1: move first, coinbase2: move second, share_target: difficulty_target(difficulty)?,
+        version_mask: version_mask & ~template.required, difficulty, identifier_omitted }
+}
+
+/// JSON params array only; the transport owns the mining.notify envelope and newline.
+pub fn notify(job: Job, job_id: str, clean: bool) -> str {
+    let branches: Vec<str> = []
+    for branch in job.template.branches { branches.push(noncetake.bitcoin.encode_hex(branch)) }
+    "[${std.json.encode(job_id)},${std.json.encode(noncetake.bitcoin.hash_to_stratum(job.template.previous))},${std.json.encode(noncetake.bitcoin.encode_hex(job.coinbase1))},${std.json.encode(noncetake.bitcoin.encode_hex(job.coinbase2))},${std.json.encode(branches)},${std.json.encode(encoded_u32(job.template.version))},${std.json.encode(encoded_u32(job.template.bits))},${std.json.encode(encoded_u32(job.template.time))},${std.json.encode(clean)}]"
+}
+
+pub fn submit(job: Job, extranonce2_hex: str, ntime_hex: str, nonce_hex: str, version_bits: Option<str>) -> Share fails { Error } {
+    if extranonce2_hex.len() != job.extranonce2_bytes * 2 { fail .InvalidShare }
+    let extranonce2 = noncetake.bitcoin.decode_hex(extranonce2_hex) catch { _ => fail .InvalidShare }
+    let time = hex_u32(ntime_hex)?
+    let nonce = hex_u32(nonce_hex)?
+    if time < job.template.minimum_time || time.to_u64() > job.template.time.to_u64() + 7200 { fail .InvalidShare }
+    let version: u32 = job.template.version
+    if version_bits is .Some(text) {
+        let bits = hex_u32(text)?
+        if (bits & ~job.version_mask) != 0 { fail .InvalidShare }
+        version = (version & ~job.version_mask) | bits
+    }
+    let coinbase = job.coinbase1.clone()
+    coinbase.push_bytes(job.extranonce1)
+    coinbase.push_bytes(extranonce2)
+    coinbase.push_bytes(job.coinbase2)
+    let merkle = noncetake.bitcoin.merkle_from_branch(noncetake.bitcoin.hash256(coinbase), job.template.branches, 0) catch { _ => fail .InvalidJob }
+    let header = noncetake.bitcoin.encode_header(noncetake.bitcoin.Header { version, previous: job.template.previous, merkle, time, bits: job.template.bits, nonce })
+    let hash = noncetake.bitcoin.hash256(header)
+    let candidate = noncetake.bitcoin.hash_meets(hash, job.template.target)
+    if !candidate && !noncetake.bitcoin.hash_meets(hash, job.share_target) { fail .LowDifficulty }
+    let block: Option<Vec<u8>> = .None
+    if candidate {
+        let serialized: Vec<u8> = []
+        serialized.push_bytes(header)
+        serialized.push_bytes(noncetake.bitcoin.write_compact(job.template.transactions.len() + 1))
+        if job.template.witness_commitment.is_empty() { serialized.push_bytes(coinbase) } else {
+            // Insert marker/flag after version, and the single reserved witness before locktime.
+            serialized.push_bytes(coinbase[0..4])
+            serialized.push_bytes([0, 1])
+            serialized.push_bytes(coinbase[4..coinbase.len() - 4])
+            serialized.push_bytes([1, 32])
+            serialized.push_bytes([0u8; 32])
+            serialized.push_bytes(coinbase[coinbase.len() - 4..coinbase.len()])
+        }
+        for raw in job.template.transactions { serialized.push_bytes(raw) }
+        if serialized.len() > noncetake.bitcoin.MAX_BLOCK_BYTES { fail .Limit }
+        block = .Some(move serialized)
+    }
+    Share { hash, header, block: move block, coinbase }
+}

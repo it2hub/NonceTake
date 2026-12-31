@@ -1,0 +1,34 @@
+namespace noncetake.runtime
+
+/// Assigned work belongs to each submitted job snapshot, including jobs from older targets.
+priv fn retarget(configured: noncetake.settings.VarDiff, mut c: Connection, now: u64) -> bool {
+    if c.http || c.worker.is_empty() || !c.subscribed || !std.f64.is_finite(c.difficulty) || c.difficulty <= 0.0 { return false }
+    if now < c.last_retarget { return false }
+    let elapsed = std.num.max((now - c.last_retarget).to_f64() / 1000.0, 0.05)
+    let burst = elapsed < configured.retarget_interval_seconds && c.shares >= configured.retarget_share_burst
+    if !burst && elapsed < configured.retarget_interval_seconds { return false }
+    let next = c.difficulty
+    if c.shares == 0 || c.window_work <= 0.0 { next *= configured.max_step_down }
+    else {
+        let ratio = c.window_work * 60.0 / configured.target_per_minute / elapsed / c.difficulty
+        let variance = configured.variance_percent / 100.0
+        let lower = 1.0 / (1.0 + variance)
+        let upper = 1.0 / std.num.max(0.1, 1.0 - variance)
+        if burst {
+            if ratio <= upper { return false }
+            next *= std.num.min(ratio, configured.max_step_up_burst)
+        } else {
+            c.smoothed_ratio += configured.retarget_smoothing * (ratio - c.smoothed_ratio)
+            if c.smoothed_ratio >= lower && c.smoothed_ratio <= upper {
+                c.last_retarget = now; c.shares = 0; c.window_work = 0.0; return false
+            }
+            next *= std.num.clamp(c.smoothed_ratio, configured.max_step_down, configured.max_step_up)
+        }
+    }
+    next = std.num.clamp(next, configured.minimum, configured.maximum)
+    c.last_retarget = now; c.shares = 0; c.window_work = 0.0
+    if !std.f64.is_finite(next) || std.f64.abs(next - c.difficulty) / c.difficulty < 0.000000001 { return false }
+    c.next_difficulty = next
+    c.smoothed_ratio = 1.0
+    true
+}

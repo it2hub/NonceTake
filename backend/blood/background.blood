@@ -1,0 +1,270 @@
+namespace noncetake.runtime
+
+priv const MAX_RECOVERY_BYTES: u64 = 10 * 1024 * 1024
+priv const MAX_RECOVERY_SCAN: u64 = 64
+priv const MAX_RECOVERY_BATCH: u64 = 4
+
+@derive(Copy, Eq, Show)
+priv enum RecoveryError { InvalidFile, InvalidEnvelope, Io }
+
+/// Longpoll is a wake-up hint only. Publication always requires a fresh verified owner refresh.
+pub fn longpoll_worker(settings: noncetake.settings.Settings, commands: std.sync.Channel<str>, results: std.sync.Channel<bool>)
+    needs { http.Client, std.sys.Fs, std.sys.Stdio } {
+    loop {
+        let .Ok(id) = (try commands.recv()) else { break }
+        let success = if id.is_empty() || id.len() > 1024 { false } else {
+            (try noncetake.rpc.get_template(settings, .Some(id))).is_ok()
+        }
+        if !success { noncetake.logging.emit(settings.log_level, "warn", "Core longpoll failed; ordinary verified refresh remains active") }
+        if results.send(success).is_err() { break }
+    }
+}
+
+priv fn recovery_field(value: std.json.Value, key: str) -> std.json.Value fails { RecoveryError } {
+    value.get(key) catch { _ => fail .InvalidEnvelope }
+}
+
+priv fn recovery_text(value: std.json.Value, key: str) -> str fails { RecoveryError } {
+    recovery_field(value, key)?.as_str() ?? fail RecoveryError.InvalidEnvelope
+}
+
+priv fn recovery_number(value: std.json.Value, key: str) -> u64 fails { RecoveryError } {
+    recovery_field(value, key)?.as_u64() ?? fail RecoveryError.InvalidEnvelope
+}
+
+/// Both the path and opened descriptor are bounded, and the read itself cannot exceed that bound.
+priv fn read_recovery_file(path: str) -> str needs { std.sys.Fs } fails { RecoveryError } {
+    let before = std.sys.Fs.stat(path) catch { _ => fail .Io }
+    if before.kind != .File || before.len == 0 || before.len > MAX_RECOVERY_BYTES { fail .InvalidFile }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => fail .Io }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let opened = std.sys.Fs.stat_fd(fd) catch { _ => fail .Io }
+    if opened.kind != .File || opened.len == 0 || opened.len > MAX_RECOVERY_BYTES { fail .InvalidFile }
+    if before.file_id() != opened.file_id() { fail .InvalidFile }
+    let bytes = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < opened.len {
+        let count = std.sys.Fs.read_at(fd, at, std.num.min(65536, opened.len - at), mut bytes) catch { _ => fail .Io }
+        if count == 0 || count > opened.len - at { fail .InvalidFile }
+        at += count
+    }
+    let extra = std.bytes.Bytes.new()
+    if (std.sys.Fs.read_at(fd, at, 1, mut extra) catch { _ => fail .Io }) != 0 { fail .InvalidFile }
+    std.text.from_utf8_slice(bytes.view_of()) catch { _ => fail .InvalidFile }
+}
+
+priv fn recovery_require(raw: [u8], at: u64, length: u64) fails { RecoveryError } {
+    if at > raw.len() || length > raw.len() - at { fail .InvalidEnvelope }
+}
+
+priv fn recovery_compact(raw: [u8], at: u64, maximum: u64) -> noncetake.bitcoin.Compact fails { RecoveryError } {
+    noncetake.bitcoin.read_compact(raw, at, maximum) catch { _ => fail .InvalidEnvelope }
+}
+
+/// Validate the recovered envelope's attribution against its actual coinbase, not editable JSON.
+priv fn recovery_coinbase(raw: [u8], start: u64, worker: str, height: u64, value: u64, network: str)
+    -> u64 fails { RecoveryError } {
+    let payout = noncetake.bitcoin.payout_script(worker.split(".")[0], network) catch { _ => fail .InvalidEnvelope }
+    let at = start
+    recovery_require(raw, at, 5)?
+    at += 4
+    let witness = raw[at] == 0
+    if witness {
+        recovery_require(raw, at, 2)?
+        if raw[at + 1] != 1 { fail .InvalidEnvelope }
+        at += 2
+    }
+    let inputs = recovery_compact(raw, at, 1)?
+    if inputs.value != 1 { fail .InvalidEnvelope }
+    at = inputs.next
+    recovery_require(raw, at, 36)?
+    for i in 0..32 { if raw[at + i] != 0 { fail .InvalidEnvelope } }
+    if std.bytes.load_u32_le(raw, at + 32) != 0xffffffff { fail .InvalidEnvelope }
+    at += 36
+    let script = recovery_compact(raw, at, 100)?
+    if script.value < 2 { fail .InvalidEnvelope }
+    at = script.next
+    recovery_require(raw, at, script.value + 4)?
+    let expected_height = noncetake.bitcoin.bip34_height(height) catch { _ => fail .InvalidEnvelope }
+    if expected_height.len() > script.value { fail .InvalidEnvelope }
+    for i in 0..expected_height.len() { if raw[at + i] != expected_height[i] { fail .InvalidEnvelope } }
+    at += script.value + 4
+    let outputs = recovery_compact(raw, at, 2)?
+    if outputs.value == 0 { fail .InvalidEnvelope }
+    at = outputs.next
+    let paid = false
+    let commitment = false
+    for _ in 0..outputs.value {
+        recovery_require(raw, at, 8)?
+        let amount = std.bytes.load_u64_le(raw, at)
+        at += 8
+        let output = recovery_compact(raw, at, 10000)?
+        at = output.next
+        recovery_require(raw, at, output.value)?
+        let script_bytes = raw[at..at + output.value]
+        if output.value == payout.len() && noncetake.bitcoin.encode_hex(script_bytes) == noncetake.bitcoin.encode_hex(payout) {
+            if paid || amount != value { fail .InvalidEnvelope }
+            paid = true
+        } else {
+            if commitment || amount != 0 || output.value != 38 || noncetake.bitcoin.encode_hex(script_bytes[0..6]) != "6a24aa21a9ed" { fail .InvalidEnvelope }
+            commitment = true
+        }
+        at += output.value
+    }
+    if !paid || commitment != witness { fail .InvalidEnvelope }
+    if witness {
+        let stack = recovery_compact(raw, at, 1)?
+        if stack.value != 1 { fail .InvalidEnvelope }
+        let reserved = recovery_compact(raw, stack.next, 32)?
+        if reserved.value != 32 { fail .InvalidEnvelope }
+        at = reserved.next
+        recovery_require(raw, at, 32)?
+        for i in 0..32 { if raw[at + i] != 0 { fail .InvalidEnvelope } }
+        at += 32
+    }
+    recovery_require(raw, at, 4)?
+    at += 4
+    let tx = noncetake.bitcoin.parse_transaction(raw[start..at]) catch { _ => fail .InvalidEnvelope }
+    if !tx.is_coinbase { fail .InvalidEnvelope }
+    at
+}
+
+/// Locate one transaction without guessing a boundary or allocating from wire counts.
+priv fn recovery_transaction_end(raw: [u8], start: u64) -> u64 fails { RecoveryError } {
+    recovery_require(raw, start, 5)?
+    let at = start + 4
+    let witness = raw[at] == 0
+    if witness {
+        recovery_require(raw, at, 2)?
+        if raw[at + 1] != 1 { fail .InvalidEnvelope }
+        at += 2
+    }
+    let inputs = recovery_compact(raw, at, raw.len() / 41)?
+    if inputs.value == 0 { fail .InvalidEnvelope }
+    at = inputs.next
+    for _ in 0..inputs.value {
+        recovery_require(raw, at, 36)?
+        at += 36
+        let script = recovery_compact(raw, at, noncetake.bitcoin.MAX_BLOCK_BYTES)?
+        at = script.next
+        recovery_require(raw, at, script.value + 4)?
+        at += script.value + 4
+    }
+    let outputs = recovery_compact(raw, at, raw.len() / 9)?
+    if outputs.value == 0 { fail .InvalidEnvelope }
+    at = outputs.next
+    for _ in 0..outputs.value {
+        recovery_require(raw, at, 8)?
+        at += 8
+        let script = recovery_compact(raw, at, noncetake.bitcoin.MAX_BLOCK_BYTES)?
+        at = script.next
+        recovery_require(raw, at, script.value)?
+        at += script.value
+    }
+    if witness {
+        for _ in 0..inputs.value {
+            let stack = recovery_compact(raw, at, raw.len())?
+            at = stack.next
+            for _ in 0..stack.value {
+                let item = recovery_compact(raw, at, noncetake.bitcoin.MAX_BLOCK_BYTES)?
+                at = item.next
+                recovery_require(raw, at, item.value)?
+                at += item.value
+            }
+        }
+    }
+    recovery_require(raw, at, 4)?
+    at + 4
+}
+
+priv fn decode_recovery(text: str, name: str, network: str) -> Candidate fails { RecoveryError } {
+    if text.is_empty() || text.len() > MAX_RECOVERY_BYTES || name.len() != 79 || !name.ends_with(".candidate.json") { fail .InvalidEnvelope }
+    let value = std.json.Value.parse(text) catch { _ => fail .InvalidEnvelope }
+    let .Object { keys, values: _ } = value else { fail .InvalidEnvelope }
+    for expected in ["hash", "block", "worker", "height", "value"] {
+        let found: u64 = 0
+        for i in 0..keys.len() { if keys.get(i) == expected { found += 1 } }
+        if found != 1 { fail .InvalidEnvelope }
+    }
+    let hash = recovery_text(value, "hash")?
+    let block = recovery_text(value, "block")?
+    let worker = recovery_text(value, "worker")?
+    let height = recovery_number(value, "height")?
+    let reward = recovery_number(value, "value")?
+    if hash.len() != 64 || name[0..64] != hash || hash != std.text.ascii_lower_str(hash) ||
+        block.len() < 162 || block.len() > 8000000 || worker.is_empty() || worker.len() > 256 || worker.contains("\u{0}") ||
+        height == 0 || height > 0x7fffffff || reward > noncetake.bitcoin.MAX_MONEY { fail .InvalidEnvelope }
+    let raw = noncetake.bitcoin.decode_hex(block) catch { _ => fail .InvalidEnvelope }
+    if raw.len() < 81 || raw.len() > noncetake.bitcoin.MAX_BLOCK_BYTES { fail .InvalidEnvelope }
+    let header = noncetake.bitcoin.parse_header(raw[0..80]) catch { _ => fail .InvalidEnvelope }
+    let digest = noncetake.bitcoin.hash256(raw[0..80])
+    if noncetake.bitcoin.hash_to_display(digest) != hash { fail .InvalidEnvelope }
+    let target = noncetake.bitcoin.compact_target(header.bits) catch { _ => fail .InvalidEnvelope }
+    let limit: [u8; 32] = [255u8; 32]
+    if network == "regtest" { limit[31] = 127 }
+    else if network == "mainnet" || network == "testnet" { for i in 28..32 { limit[i] = 0 } }
+    else { fail .InvalidEnvelope }
+    if noncetake.bitcoin.target_compare(target, limit) > 0 || !noncetake.bitcoin.hash_meets(digest, target) { fail .InvalidEnvelope }
+    let count = recovery_compact(raw, 80, 100000)?
+    if count.value == 0 { fail .InvalidEnvelope }
+    let coinbase_end = recovery_coinbase(raw, count.next, worker, height, reward, network)?
+    let at = count.next
+    let weight = count.next * 4
+    let txids: Vec<[u8; 32]> = []
+    for index in 0..count.value {
+        let end = if index == 0 { coinbase_end } else { recovery_transaction_end(raw, at)? }
+        let tx = noncetake.bitcoin.parse_transaction(raw[at..end]) catch { _ => fail .InvalidEnvelope }
+        if (index != 0 && tx.is_coinbase) || weight > noncetake.bitcoin.MAX_BLOCK_BYTES - tx.weight { fail .InvalidEnvelope }
+        weight += tx.weight
+        txids.push(tx.txid)
+        at = end
+    }
+    if at != raw.len() { fail .InvalidEnvelope }
+    let merkle = noncetake.bitcoin.merkle_root(txids) catch { _ => fail .InvalidEnvelope }
+    if merkle != header.merkle { fail .InvalidEnvelope }
+    Candidate { hash, block, worker, height: height.to_u32(), value: reward, connection: 0, request: "null" }
+}
+
+/// Rotate the directory cursor so inflight deduplication cannot starve later files.
+priv fn recovery_scan(settings: noncetake.settings.Settings, results: std.sync.Channel<Candidate>, cursor: u64) -> u64
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let entries = match try std.sys.Fs.list(settings.block_submit_data_dir) {
+        .Ok(items) => items,
+        .Err(_) => { noncetake.logging.emit(settings.log_level, "warn", "candidate recovery listing failed"); return 0 },
+    }
+    if entries.is_empty() { return 0 }
+    let at = if cursor < entries.len() { cursor } else { 0 }
+    let examined: u64 = 0
+    let emitted: u64 = 0
+    let invalid = false
+    while examined < std.num.min(entries.len(), MAX_RECOVERY_SCAN) && emitted < MAX_RECOVERY_BATCH {
+        let position = at
+        let entry = entries[at]
+        at = if at + 1 == entries.len() { 0 } else { at + 1 }
+        examined += 1
+        if !entry.name.ends_with(".candidate.json") { continue }
+        let candidate = try {
+            let text = read_recovery_file(std.path.join(settings.block_submit_data_dir, entry.name))?
+            decode_recovery(text, entry.name, settings.network)?
+        }
+        match candidate {
+            .Ok(value) => {
+                if results.try_send(move value).is_err() { return position }
+                emitted += 1
+            },
+            .Err(_) => invalid = true,
+        }
+    }
+    if invalid { noncetake.logging.emit(settings.log_level, "warn", "candidate recovery skipped invalid or unavailable entries; files retained") }
+    at
+}
+
+/// Recovery IO never runs on the socket owner. Channel closure ends the worker.
+pub fn recovery_worker(settings: noncetake.settings.Settings, commands: std.sync.Channel<bool>, results: std.sync.Channel<Candidate>)
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let cursor: u64 = 0
+    loop {
+        let .Ok(scan) = (try commands.recv()) else { break }
+        if scan { cursor = recovery_scan(settings, results, cursor) }
+    }
+}

@@ -1,0 +1,34 @@
+namespace noncetake.web
+
+test "dashboard escapes title network and configured connection address" {
+    let page = document("<script>alert(1)</script>", "mainnet\" onload=\"bad", .Some("stratum+tcp://host:3333/<img>"), false)?
+    assert !page.contains("<script>alert(1)</script>")
+    assert page.contains("&lt;script&gt;")
+    assert !page.contains("data-network=\"mainnet\" onload")
+    assert page.contains("&lt;img&gt;")
+}
+
+test "dashboard hides absent endpoint and unauthenticated peer link" {
+    let page = document("Overview", "mainnet", .None, false)?
+    assert !page.contains("id=\"connection\"")
+    assert !page.contains("href=\"/p2p-fast-peers\"")
+    assert page.contains("id=\"address-form\"")
+    assert !page.contains("react")
+}
+
+test "dashboard exposes management link only for an authenticated session" {
+    let page = document("Overview", "regtest", .Some("stratum+tcp://localhost:3333"), true)?
+    assert page.contains("href=\"/p2p-fast-peers\"")
+    assert page.contains("stratum+tcp://localhost:3333")
+    assert page.contains("/assets/dashboard.mjs")
+}
+
+test "test_document_when_javascript_is_disabled_returns_fallback_notice" {
+    let page = document("Overview", "mainnet", .None, false)?
+    assert page.contains("Enable JavaScript for live statistics and peer management.")
+}
+
+test "test_document_when_labels_are_empty_returns_empty_network_attribute" {
+    let page = document("", "", .Some(""), false)?
+    assert page.contains("data-network=\"\"")
+}

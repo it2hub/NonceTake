@@ -1,0 +1,330 @@
+namespace noncetake.p2p
+
+priv fn first_wire() -> [u8; 80] fails { Error, noncetake.bitcoin.Error } {
+    wire_header(noncetake.bitcoin.decode_hex("010000006fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000982051fd1e4ba744bbbe680e1fee14677ba1a3c3540bf7b1cdb606e857233e0e61bc6649ffff001d01e36299")?)?
+}
+
+priv fn second_wire() -> [u8; 80] fails { Error, noncetake.bitcoin.Error } {
+    wire_header(noncetake.bitcoin.decode_hex("010000004860eb18bf1b1620e37e9490fc8a427514416fd75159ab86688e9a8300000000d5fdcc541e25de1c7a5addedf24858b8bb665c9f36ef744ee42c316022c90f9bb0bc6649ffff001d08d2bd61")?)?
+}
+
+priv fn first_active() -> ActiveTip fails { Error, noncetake.bitcoin.Error } {
+    let header = noncetake.bitcoin.parse_header(first_wire()?)?
+    ActiveTip { hash: header.previous, next_height: 1, bits: header.bits,
+        target: noncetake.bitcoin.compact_target(header.bits)?, median_time_past: header.time - 1,
+        template_version: 0x20000000, required_mask: 0 }
+}
+
+test "P2P message encoding includes magic command length and standard checksum" {
+    let payload = encode_nonce(0x12345678)
+    let magic = network_magic("regtest")?
+    let frame = encode_message(magic, "ping", payload)?
+    assert std.bytes.load_u32_le(frame, 0) == magic
+    assert std.bytes.load_u32_le(frame, 16) == 8
+    let checksum = noncetake.bitcoin.hash256(payload)
+    for i in 0..4 { assert frame[20 + i] == checksum[i] }
+    let decoder = Decoder.new(magic)
+    assert decoder.feed(frame)? == [.Ping { nonce: 0x12345678 }]
+    assert (try encode_message(magic, "", [])).is_err()
+    assert (try encode_message(magic, "longerthan12x", [])).is_err()
+}
+
+test "P2P incremental decoder accepts every split boundary and coalesced frames" {
+    let magic = network_magic("mainnet")?
+    let frame = encode_message(magic, "ping", encode_nonce(42))?
+    for split in 0..frame.len() + 1 {
+        let decoder = Decoder.new(magic)
+        let events = decoder.feed(frame[0..split])?
+        events.append_move(decoder.feed(frame[split..frame.len()])?)
+        assert events == [.Ping { nonce: 42 }]
+    }
+    let together = frame.clone()
+    together.push_bytes(encode_message(magic, "verack", [])?)
+    let decoder = Decoder.new(magic)
+    assert decoder.feed(together)? == [.Ping { nonce: 42 }, .Verack]
+}
+
+test "P2P incoming checksum remains deliberately outside fast framing validation" {
+    let magic = network_magic("mainnet")?
+    let frame = encode_message(magic, "ping", encode_nonce(7))?
+    frame[20] ^= 255
+    let decoder = Decoder.new(magic)
+    assert decoder.feed(frame)? == [.Ping { nonce: 7 }]
+}
+
+test "P2P decoder rejects wrong magic and becomes poisoned" {
+    let decoder = Decoder.new(network_magic("mainnet")?)
+    let frame = encode_message(network_magic("regtest")?, "verack", [])?
+    assert (try decoder.feed(frame)).is_err()
+    assert (try decoder.feed([])).is_err()
+}
+
+test "P2P decoder rejects invalid ASCII and nonzero command padding" {
+    let magic = network_magic("mainnet")?
+    let bad_ascii = encode_message(magic, "verack", [])?
+    bad_ascii[4] = 31
+    let one = Decoder.new(magic)
+    assert (try one.feed(bad_ascii)).is_err()
+    let bad_padding = encode_message(magic, "verack", [])?
+    bad_padding[15] = 1
+    let two = Decoder.new(magic)
+    assert (try two.feed(bad_padding)).is_err()
+    let empty = encode_message(magic, "verack", [])?
+    for i in 4..16 { empty[i] = 0 }
+    let three = Decoder.new(magic)
+    assert (try three.feed(empty)).is_err()
+}
+
+test "P2P decoder rejects oversized declared payload before buffering it" {
+    let magic = network_magic("mainnet")?
+    let frame = encode_message(magic, "verack", [])?
+    frame.put_u32_le(16, (MAX_PAYLOAD + 1).to_u32())
+    let decoder = Decoder.new(magic)
+    assert (try decoder.feed(frame)).is_err()
+    assert decoder.retained_bytes() == 24
+}
+
+test "block header arrives at byte 80 and four MiB body drains with bounded retention" {
+    let magic = network_magic("mainnet")?
+    let header = first_wire()?
+    let prefix = encode_message(magic, "block", header)?
+    prefix.put_u32_le(16, MAX_PAYLOAD.to_u32())
+    let decoder = Decoder.new(magic)
+    assert decoder.feed(prefix[0..103])?.len() == 0
+    assert decoder.feed(prefix[103..104])? == [.Header { wire: header, source: .Block }]
+    let remaining = MAX_PAYLOAD - 80
+    let tail: [u8; 4096] = [0u8; 4096]
+    while remaining > 0 {
+        let n = std.num.min<u64>(remaining, 4096)
+        assert decoder.feed(tail[0..n])?.len() == 0
+        assert decoder.retained_bytes() <= 104
+        remaining -= n
+    }
+    assert decoder.retained_bytes() == 0
+    assert decoder.feed(encode_message(magic, "verack", [])?)? == [.Verack]
+}
+
+test "compact block also emits a single early header across bytewise fragmentation" {
+    let magic = network_magic("mainnet")?
+    let header = first_wire()?
+    let body: Vec<u8> = header.to_vec()
+    body.push_bytes([1, 2, 3, 4, 5, 6, 7, 8, 0, 0])
+    let frame = encode_message(magic, "cmpctblock", body)?
+    let decoder = Decoder.new(magic)
+    let events: Vec<Event> = []
+    for i in 0..frame.len() { events.append_move(decoder.feed(frame[i..i + 1])?) }
+    assert events == [.Header { wire: header, source: .CompactBlock }]
+    let short = encode_message(magic, "block", [0u8; 79])?
+    let bad = Decoder.new(magic)
+    assert (try bad.feed(short)).is_err()
+}
+
+test "headers decoder accepts real linked headers and empty list" {
+    let magic = network_magic("mainnet")?
+    let first = first_wire()?
+    let second = second_wire()?
+    let decoder = Decoder.new(magic)
+    assert decoder.feed(encode_message(magic, "headers", encode_headers([first, second])?)?)? == [
+        .Header { wire: first, source: .Headers }, .Header { wire: second, source: .Headers }
+    ]
+    assert decoder.feed(encode_message(magic, "headers", [0])?)?.len() == 0
+}
+
+test "headers decoder rejects discontinuity nonzero counts trailing bytes and truncation" {
+    let first = first_wire()?
+    let second = second_wire()?
+    let discontinuous = second
+    discontinuous[4] ^= 1
+    assert (try parse_headers(encode_headers([first, discontinuous])?)).is_err()
+    let nonzero = encode_headers([first])?
+    nonzero[81] = 1
+    assert (try parse_headers(nonzero)).is_err()
+    let trailing = encode_headers([first])?
+    trailing.push(0)
+    assert (try parse_headers(trailing)).is_err()
+    assert (try parse_headers([1, 2, 3])).is_err()
+    assert (try parse_headers([253, 0, 0])).is_err()
+    assert (try parse_headers(noncetake.bitcoin.write_compact(2001))).is_err()
+}
+
+test "inventory decoder enforces count exact length and witness block type preservation" {
+    let payload: Vec<u8> = [2]
+    payload.push_u32_le(0x40000002)
+    payload.push_bytes([7u8; 32])
+    payload.push_u32_le(4)
+    payload.push_bytes([9u8; 32])
+    let items = parse_inventory(payload)?
+    assert items.len() == 2 && items[0].kind == 0x40000002 && items[1].kind == 4
+    assert items[0].hash == [7u8; 32]
+    assert parse_inventory([0])?.len() == 0
+    assert (try parse_inventory([1])).is_err()
+    assert (try parse_inventory([0, 0])).is_err()
+    assert (try parse_inventory(noncetake.bitcoin.write_compact(50001))).is_err()
+}
+
+test "getheaders codec accepts 101 locators and rejects zero excess and nonminimal counts" {
+    let locators: Vec<[u8; 32]> = Vec.filled(101, [5u8; 32])
+    let payload = encode_getheaders(locators, [9u8; 32])?
+    match parse_getheaders(payload)? {
+        .GetHeaders { locators: found, stop } => { assert found.len() == 101; assert stop == [9u8; 32] },
+        _ => assert false,
+    }
+    assert (try encode_getheaders([], [0u8; 32])).is_err()
+    assert (try encode_getheaders(Vec.filled(102, [0u8; 32]), [0u8; 32])).is_err()
+    assert (try parse_getheaders([0, 0, 0, 0, 0])).is_err()
+    assert (try parse_getheaders([0, 0, 0, 0, 253, 1, 0])).is_err()
+}
+
+test "version codec retains protocol network address nonce height and relay choice" {
+    let ip: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 127, 0, 0, 1]
+    let payload = encode_version(900000, 1700000000, 123456, ip, 8333)?
+    let version = parse_version(payload)?
+    assert version.protocol == 70016 && version.services == 1033
+    assert version.nonce == 123456 && version.start_height == 900000
+    assert version.timestamp == 1700000000 && !version.relay
+    assert version.user_agent == "/NonceTake:0.1.0/"
+    assert payload[44] == 0x20 && payload[45] == 0x8d
+    assert (try encode_version(std.u32.MAX, 0, 0, ip, 0)).is_err()
+}
+
+test "version decoder rejects obsolete malformed and trailing metadata" {
+    let ip: [u8; 16] = [0u8; 16]
+    let version = encode_version(1, 0, 0, ip, 0)?
+    let obsolete = version.clone()
+    obsolete.put_u32_le(0, 1)
+    assert (try parse_version(obsolete)).is_err()
+    let trailing = version.clone()
+    trailing.push(0)
+    assert (try parse_version(trailing)).is_err()
+    for n in 0..84 { assert (try parse_version(version[0..n])).is_err() }
+    let nonminimal: Vec<u8> = version[0..80].to_vec()
+    nonminimal.push_bytes([253, 0, 0, 0, 0, 0, 0])
+    assert (try parse_version(nonminimal)).is_err()
+}
+
+test "test_feed_when_user_agent_contains_non_utf8_preserves_version_and_following_ping" {
+    let magic = network_magic("mainnet")?
+    let payload = encode_version(900000, 1700000000, 123456, [0u8; 16], 8333)?
+    payload[81] = 255
+    let frames = encode_message(magic, "version", payload)?
+    frames.push_bytes(encode_message(magic, "ping", encode_nonce(42))?)
+    let decoder = Decoder.new(magic)
+    let events = decoder.feed(frames)?
+    assert events.len() == 2
+    match events[0] {
+        .Version { info } => assert info.user_agent == "�NonceTake:0.1.0/",
+        _ => assert false,
+    }
+    assert events[1] == .Ping { nonce: 42 }
+    decoder.finish()?
+}
+
+test "verack ping and pong enforce their exact payload lengths" {
+    let magic = network_magic("mainnet")?
+    let a = Decoder.new(magic)
+    assert (try a.feed(encode_message(magic, "verack", [0])?)).is_err()
+    let b = Decoder.new(magic)
+    assert (try b.feed(encode_message(magic, "ping", [0u8; 7])?)).is_err()
+    let c = Decoder.new(magic)
+    assert c.feed(encode_message(magic, "pong", encode_nonce(99))?)? == [.Pong { nonce: 99 }]
+    assert encode_sendcmpct(true) == [1, 2, 0, 0, 0, 0, 0, 0, 0]
+}
+
+test "fast guard validates historical mainnet linked headers without RPC" {
+    let first = first_wire()?
+    let second = second_wire()?
+    let first_time = noncetake.bitcoin.parse_header(first)?.time
+    let second_time = noncetake.bitcoin.parse_header(second)?.time
+    let accepted = validate_fast(first, first_active()?, "mainnet", first_time.to_u64())?
+    assert accepted.height == 1 && accepted.next.next_height == 2
+    assert accepted.next.hash == noncetake.bitcoin.hash256(first)
+    assert accepted.min_time == first_time + 1 && accepted.job_time == first_time + 1
+    assert accepted.next.template_version == 0x20000000
+    let next = validate_fast(second, accepted.next, "bitcoin", second_time.to_u64())?
+    assert next.height == 2 && next.next.next_height == 3
+    assert next.hash == noncetake.bitcoin.hash256(second)
+}
+
+test "fast guard rejects nonmainnet policies malformed input wrong parent bits and target" {
+    let wire = first_wire()?
+    let now = noncetake.bitcoin.parse_header(wire)?.time.to_u64()
+    assert (try validate_fast(wire, first_active()?, "regtest", now)).is_err()
+    assert (try validate_fast(wire, first_active()?, "testnet", now)).is_err()
+    assert (try validate_fast([], first_active()?, "mainnet", now)).is_err()
+    let parent = first_active()?
+    parent.hash[0] ^= 1
+    assert (try validate_fast(wire, parent, "mainnet", now)).is_err()
+    let bits = first_active()?
+    bits.bits = 0x1c00ffff
+    assert (try validate_fast(wire, bits, "mainnet", now)).is_err()
+    let target = first_active()?
+    target.target[0] = 1
+    assert (try validate_fast(wire, target, "mainnet", now)).is_err()
+}
+
+test "fast guard refuses height overflow retarget required bits and obsolete signed versions" {
+    let wire = first_wire()?
+    let now = noncetake.bitcoin.parse_header(wire)?.time.to_u64()
+    let height = first_active()?
+    height.next_height = std.u32.MAX
+    assert (try validate_fast(wire, height, "mainnet", now)).is_err()
+    let boundary = first_active()?
+    boundary.next_height = 2015
+    assert (try validate_fast(wire, boundary, "mainnet", now)).is_err()
+    let required = first_active()?
+    required.required_mask = 0x1000
+    assert (try validate_fast(wire, required, "mainnet", now)).is_err()
+    let obsolete = first_active()?
+    obsolete.next_height = 388381
+    assert (try validate_fast(wire, obsolete, "mainnet", now)).is_err()
+}
+
+test "fast guard rejects MTP future time and invalid proof of work" {
+    let wire = first_wire()?
+    let time = noncetake.bitcoin.parse_header(wire)?.time
+    let mtp = first_active()?
+    mtp.median_time_past = time
+    assert (try validate_fast(wire, mtp, "mainnet", time.to_u64())).is_err()
+    assert (try validate_fast(wire, first_active()?, "mainnet", time.to_u64() - 7201)).is_err()
+    // A parent at the exact future limit would require an unmineable time for its child.
+    assert (try validate_fast(wire, first_active()?, "mainnet", time.to_u64() - 7200)) is .Err(.InvalidTime)
+    assert (try validate_fast(wire, first_active()?, "mainnet", std.u64.MAX)).is_err()
+    let invalid = wire
+    invalid[76] ^= 1
+    assert (try validate_fast(invalid, first_active()?, "mainnet", time.to_u64())).is_err()
+}
+
+test "P2P EOF rejects every incomplete frame prefix" {
+    let magic = network_magic("mainnet")?
+    let frame = encode_message(magic, "ping", encode_nonce(42))?
+    let empty = Decoder.new(magic)
+    empty.finish()?
+    for n in 1..frame.len() {
+        let decoder = Decoder.new(magic)
+        assert decoder.feed(frame[0..n])?.len() == 0
+        assert (try decoder.finish()) is .Err(.InvalidPayload)
+    }
+    let whole = Decoder.new(magic)
+    assert whole.feed(frame)?.len() == 1
+    whole.finish()?
+}
+
+test "controlled test policy cannot enable easy PoW through production fast entry" {
+    let header = noncetake.bitcoin.Header { version: 4, previous: [0u8; 32], merkle: [1u8; 32],
+        time: 1700000000, bits: 0x207fffff, nonce: 0 }
+    let target = noncetake.bitcoin.compact_target(header.bits)?
+    let wire = noncetake.bitcoin.encode_header(header)
+    let found = false
+    for nonce in 0..1000 {
+        std.bytes.store_u32_le_slice(mut wire, 76, nonce.to_u32())
+        if noncetake.bitcoin.hash_meets(noncetake.bitcoin.hash256(wire), target) { found = true; break }
+    }
+    assert found
+    let active = ActiveTip { hash: [0u8; 32], next_height: 900000, bits: 0x207fffff, target,
+        median_time_past: 1699999999, template_version: 0x20000000, required_mask: 0 }
+    assert validate_fast_policy(wire, active, 1700000000, target)?.height == 900000
+    assert (try validate_fast(wire, active, "mainnet", 1700000000)) is .Err(.TargetMismatch)
+    assert (try validate_fast(wire, active, "regtest", 1700000000)) is .Err(.WrongNetwork)
+    wire[3] = 128
+    assert (try validate_fast_policy(wire, active, 1700000000, target)) is .Err(.ObsoleteVersion)
+}

@@ -1,0 +1,210 @@
+namespace noncetake.rpc
+
+/// Errors deliberately carry neither credentials, response bodies nor endpoint URLs.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidEndpoint
+    InvalidParameters
+    InvalidCookie
+    ReadCookie
+    Authentication
+    Transport
+    Timeout
+    HttpStatus { status: u16 }
+    InvalidResponse
+    Remote { code: i64 }
+    WrongNetwork
+    WrongGenesis
+    InitialDownload
+}
+
+@derive(Eq, Show)
+pub struct Chain {
+    pub chain: str
+    pub blocks: u64
+    pub headers: u64
+    pub initial_download: bool
+}
+
+@derive(std.Json)
+priv struct Request {
+    jsonrpc: str
+    id: u64
+    method: str
+    params: std.json.Value
+}
+
+priv const MAX_RESPONSE_BYTES: u64 = 32 * 1024 * 1024
+
+/// The explicit RPC port has the same precedence as the original Node client.
+/// Strip userinfo before passing a URL to HTTP so errors cannot expose passwords.
+pub fn endpoint(settings: noncetake.settings.Settings) -> str fails { Error } {
+    let url = std.url.parse_view(settings.rpc_url) catch { std.Malformed { .. } => fail .InvalidEndpoint }
+    if !std.text.eq_ignore_ascii_case(url.scheme, "http") || url.host.is_empty() ||
+        url.fragment.is_some() || settings.rpc_port == 0 { fail .InvalidEndpoint }
+    let target = "http://${url.host}:${settings.rpc_port}${url.path}"
+    if url.query is .Some(query) { target.push("?$query") }
+    target
+}
+
+priv fn userinfo(settings: noncetake.settings.Settings) -> (str, str) fails { Error } {
+    let url = std.url.parse_view(settings.rpc_url) catch { std.Malformed { .. } => fail .InvalidEndpoint }
+    let encoded = url.userinfo.to_owned()
+    if encoded.is_empty() { return ("", "") }
+    let colon = encoded.find(":") catch { std.NotFound {} => encoded.len() }
+    let name: str = ""
+    let password: str = ""
+    std.url.decode_component(encoded[0..colon], mut name) catch { std.Malformed { .. } => fail .InvalidEndpoint }
+    if colon < encoded.len() {
+        std.url.decode_component(encoded[colon + 1..encoded.len()], mut password) catch { std.Malformed { .. } => fail .InvalidEndpoint }
+    }
+    (name, password)
+}
+
+priv fn authorization(settings: noncetake.settings.Settings) -> str needs { std.sys.Fs } fails { Error } {
+    let material: str = if !settings.rpc_cookiefile.is_empty() {
+        let cookie = std.sys.Fs.read_text(settings.rpc_cookiefile) catch {
+            std.sys.IoError { .. } => fail .ReadCookie,
+            std.Malformed { .. } => fail .InvalidCookie,
+        }
+        let text = cookie.trim()
+        let colon = text.find(":") catch { std.NotFound {} => fail .InvalidCookie }
+        if colon == 0 || colon + 1 >= text.len() || text.len() > 4096 || text.contains("\r") || text.contains("\n") {
+            fail .InvalidCookie
+        }
+        text
+    } else {
+        let (url_name, url_password) = userinfo(settings)?
+        let name = if settings.rpc_user.is_empty() { url_name } else { settings.rpc_user.clone() }
+        let password = if settings.rpc_password.is_empty() { url_password } else { settings.rpc_password.clone() }
+        if name.contains(":") { fail .InvalidParameters }
+        "$name:$password"
+    }
+    defer std.text.zeroize(mut material)
+    let encoded = std.enc.base64_str(material, .Standard)
+    defer std.text.zeroize(mut encoded)
+    "Basic $encoded"
+}
+
+/// Decode one response from a dedicated HTTP connection with request id 1.
+/// Missing/duplicate envelope members and unrelated response ids fail closed.
+pub fn decode_response(status: u16, text: str) -> std.json.Value fails { Error } {
+    if status == 401 { fail .Authentication }
+    if status != 200 && status != 500 { fail .HttpStatus { status } }
+    if text.len() > MAX_RESPONSE_BYTES { fail .InvalidResponse }
+    let doc = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail .InvalidResponse }
+    let .Object { keys, values: _ } = doc else { fail .InvalidResponse }
+    let id_count: u64 = 0
+    let error_count: u64 = 0
+    let result_count: u64 = 0
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if key == "id" { id_count += 1 }
+        if key == "error" { error_count += 1 }
+        if key == "result" { result_count += 1 }
+    }
+    if id_count != 1 || error_count != 1 || result_count != 1 { fail .InvalidResponse }
+    let id = doc.get_view("id") ?? fail Error.InvalidResponse
+    if id.as_u64() != .Some(1) { fail .InvalidResponse }
+    let error = doc.get_view("error") ?? fail Error.InvalidResponse
+    if !(error is .Null) {
+        let .Object { .. } = error else { fail .InvalidResponse }
+        let code_value = error.get_view("code") ?? fail Error.InvalidResponse
+        let code = code_value.as_i64() ?? fail Error.InvalidResponse
+        fail .Remote { code }
+    }
+    if status != 200 { fail .HttpStatus { status } }
+    doc.get("result") catch { std.NotFound {} => fail .InvalidResponse }
+}
+
+/// Transport errors are intentionally sanitized. No transparent retry of POST: the caller
+/// decides ownership/idempotence after an uncertain submitblock result.
+pub fn call_with_timeout(settings: noncetake.settings.Settings, method: str, params: std.json.Value, timeout_ms: u64)
+    -> std.json.Value needs { http.Client, std.sys.Fs } fails { Error } {
+    if method.is_empty() || method.len() > 128 || timeout_ms == 0 || timeout_ms > 600000 || !(params is .List { .. }) {
+        fail .InvalidParameters
+    }
+    let target = endpoint(settings)?
+    let auth = authorization(settings)?
+    defer std.text.zeroize(mut auth)
+    let body = std.json.encode(Request { jsonrpc: "1.0", id: 1, method: method.clone(), params: params.clone() })
+    let request = http.ClientRequest.post(target).with_json_body(body)
+        .with_timeout(http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, idle_ms: timeout_ms, total_ms: timeout_ms })
+        .with_max_response_bytes(MAX_RESPONSE_BYTES)
+        .with_header("Authorization", auth) catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } |
+            http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail .InvalidParameters,
+        }
+    let response = http.Client.execute(request) catch {
+        http.ClientError.Request { kind: http.RequestError.Timeout { .. }, .. } => fail .Timeout,
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail .Transport,
+    }
+    let text = response.text() catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail .InvalidResponse }
+    decode_response(response.status, text)?
+}
+
+pub fn call(settings: noncetake.settings.Settings, method: str, params: std.json.Value)
+    -> std.json.Value needs { http.Client, std.sys.Fs } fails { Error } {
+    call_with_timeout(settings, method, params, settings.rpc_timeout_ms)?
+}
+
+pub fn genesis_hash(network: str) -> str fails { Error } {
+    match network {
+        "mainnet" => "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
+        "testnet" => "000000000933ea01ad0ee984209779baaec3ced90fa3f408719526f8d77f4943",
+        "regtest" => "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206",
+        _ => fail .WrongNetwork,
+    }
+}
+
+pub fn validate_chain(network: str, info: std.json.Value, genesis: std.json.Value) -> Chain fails { Error } {
+    let expected = match network { "mainnet" => "main", "testnet" => "test", "regtest" => "regtest", _ => fail .WrongNetwork }
+    let chain_value = info.get_view("chain") ?? fail Error.InvalidResponse
+    let chain = chain_value.as_str() ?? fail Error.InvalidResponse
+    if chain != expected { fail .WrongNetwork }
+    let genesis_text = genesis.as_str() ?? fail Error.InvalidResponse
+    if genesis_text != genesis_hash(network)? { fail .WrongGenesis }
+    let blocks_value = info.get_view("blocks") ?? fail Error.InvalidResponse
+    let blocks = blocks_value.as_u64() ?? fail Error.InvalidResponse
+    let headers_value = info.get_view("headers") ?? fail Error.InvalidResponse
+    let headers = headers_value.as_u64() ?? fail Error.InvalidResponse
+    let ibd_value = info.get_view("initialblockdownload") ?? fail Error.InvalidResponse
+    let initial_download = ibd_value.as_bool() ?? fail Error.InvalidResponse
+    if initial_download && !(network == "regtest" && blocks == 0) { fail .InitialDownload }
+    Chain { chain, blocks, headers, initial_download }
+}
+
+/// Call before fetching a new complete template; the coordinator must begin its refresh
+/// token before this validation so a failed probe invalidates older in-flight results.
+pub fn verify_chain(settings: noncetake.settings.Settings) -> Chain needs { http.Client, std.sys.Fs } fails { Error } {
+    let empty = std.json.Value.parse("[]") catch { std.json.Bad { .. } => fail .InvalidParameters }
+    let zero = std.json.Value.parse("[0]") catch { std.json.Bad { .. } => fail .InvalidParameters }
+    let info = call(settings, "getblockchaininfo", empty)?
+    let genesis = call(settings, "getblockhash", zero)?
+    validate_chain(settings.network, info, genesis)?
+}
+
+/// The caller validates chain identity before this request and validates the complete GBT
+/// with the mining module before publication. Longpoll gets its own finite timeout.
+pub fn get_template(settings: noncetake.settings.Settings, longpoll: Option<str>)
+    -> std.json.Value needs { http.Client, std.sys.Fs } fails { Error } {
+    let request = std.json.object()
+    request.push("rules", std.json.Value.parse(r#"["segwit"]"#) catch { std.json.Bad { .. } => fail .InvalidParameters })
+    if longpoll is .Some(id) { request.push("longpollid", .Str { value: id.clone() }) }
+    let one = request.finish()
+    let params_text = "[${std.json.encode(one)}]"
+    let params = std.json.Value.parse(params_text) catch { std.json.Bad { .. } => fail .InvalidParameters }
+    let timeout = if longpoll.is_some() { settings.longpoll_timeout_ms } else { settings.rpc_timeout_ms }
+    call_with_timeout(settings, "getblocktemplate", params, timeout)?
+}
+
+pub fn submit_block(settings: noncetake.settings.Settings, hex: str) -> Option<str> needs { http.Client, std.sys.Fs } fails { Error } {
+    if hex.is_empty() || hex.len() > 8 * 1024 * 1024 { fail .InvalidParameters }
+    let params = std.json.Value.parse("[${std.json.encode(hex)}]") catch { std.json.Bad { .. } => fail .InvalidParameters }
+    let result = call(settings, "submitblock", params)?
+    match result {
+        .Null => .None,
+        .Str { value } => .Some(value.clone()),
+        .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => fail .InvalidResponse,
+    }
+}

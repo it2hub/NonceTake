@@ -1,0 +1,186 @@
+namespace noncetake.runtime
+
+test "nonce lease pruning preserves live and quarantined allocations" {
+    let leases: Map<str, u64> = Map.new()
+    leases.insert("active", std.u64.MAX)
+    leases.insert("future", 101)
+    leases.insert("at-deadline", 100)
+    leases.insert("expired", 99)
+    prune_nonces(mut leases, 100)
+    assert leases.len() == 2
+    assert leases.contains("active") && leases.contains("future")
+}
+
+test "deadline skips a connection accepted after the loop time snapshot" {
+    assert !deadline_elapsed(100, 101, 10000)
+    assert !deadline_elapsed(101, 101, 10000)
+    assert !deadline_elapsed(10101, 101, 10000)
+    assert deadline_elapsed(10102, 101, 10000)
+    assert !deadline_elapsed(0, std.u64.MAX, 1)
+}
+
+test "configure intersects the requested version mask and honors minimum bits" {
+    let params = std.json.Value.parse("[[\"version-rolling\"],{\"version-rolling.mask\":\"00002000\",\"version-rolling.min-bit-count\":1}]")?
+    let value = negotiate(params)?
+    assert value.enabled && value.mask == 0x2000
+    assert std.json.Value.parse(configuration_result(params, value))? == std.json.Value.parse("{\"version-rolling\":true,\"version-rolling.mask\":\"00002000\"}")?
+    let impossible = std.json.Value.parse("[[\"version-rolling\"],{\"version-rolling.mask\":\"00002000\",\"version-rolling.min-bit-count\":2}]")?
+    assert !negotiate(impossible)?.enabled
+}
+
+test "configure declines unknown extensions without enabling version rolling" {
+    let params = std.json.Value.parse("[[\"unknown-extension\"],{}]")?
+    let value = negotiate(params)?
+    assert !value.requested && !value.enabled && value.mask == 0
+    assert configuration_result(params, value) == "{\"unknown-extension\":false}"
+}
+
+test "request parser accepts a standard object and preserves its scalar id" {
+    let request = parse_request("{\"id\":7,\"method\":\"mining.subscribe\",\"params\":[]}")?
+    assert request_id(request) == "7"
+}
+
+test "request parser rejects null arrays missing methods and overlong lines" {
+    for input in ["null", "[]", "{}", "{\"method\":0}", ""] {
+        assert (try parse_request(input)).is_err()
+    }
+    assert (try parse_request(std.text.repeat("x", 16385))).is_err()
+}
+
+test "wire parameters reject numbers booleans null and absent items without coercion" {
+    let input = std.json.Value.parse("[\"0\",0,false,null]")?
+    assert parameter(input, 0) == .Some("0")
+    for index in 1..6 { assert parameter(input, index).is_none() }
+}
+
+test "request id escapes quotes and replaces compound or overlong ids" {
+    let request = parse_request("{\"id\":\"a\\\"b\",\"method\":\"m\"}")?
+    let rendered = std.json.Value.parse(response(request_id(request), "true"))?
+    assert field(rendered, "id").as_str() == .Some("a\"b")
+    assert request_id(parse_request("{\"id\":{},\"method\":\"m\"}")?) == "null"
+}
+
+test "extranonce allocation covers widths and fails before reuse or invalid shift" {
+    assert extranonce(255, 1)? == [255]
+    assert (try extranonce(256, 1)).is_err()
+    assert (try extranonce(0, 0)).is_err()
+    assert (try extranonce(0, 9)).is_err()
+    assert extranonce(std.u64.MAX, 8)? == [255,255,255,255,255,255,255,255]
+    for width in 1..9 { assert extranonce(1, width)?.len() == width }
+}
+
+test "error responses escape attacker text and retain the Stratum error code" {
+    let message = rejection("17", 22, "bad\"\nrequest")
+    let value = std.json.Value.parse(message)?
+    assert field(value, "id").as_u64() == .Some(17)
+    let .List { items } = field(value, "error") else { assert false; return }
+    assert items.get(0).as_u64() == .Some(22)
+    assert items.get(1).as_str() == .Some("bad\"\nrequest")
+}
+
+test "candidate envelope publication keeps exact bytes on a normal filesystem" {
+    provide { std.sys.MemFs } {
+        durable("/candidate", "{\"complete\":true}")?
+        assert std.sys.Fs.read_text("/candidate")? == "{\"complete\":true}"
+    }
+}
+
+test "test_cache_statistics_when_reopened_preserves_counts_and_escaped_http_block_contract" {
+    let initial = noncetake.store.Snapshot { blocks: [], accepted: 0, rejected: 0, round_shares: 0, reset_epoch: 0 }
+    let state = State { connections: Map.new(), coordinator: noncetake.jobs.Coordinator.new(5000, 1000)?, statistics: initial.clone() }
+    let snapshot = noncetake.store.Snapshot { blocks: [
+        noncetake.store.Block { hash: "hash1", worker: "miner\"\nworker", height: 102, value: 5000000001, accepted: true, utc: "2026-12-30T00:00:00Z" },
+        noncetake.store.Block { hash: "hash2", worker: "other", height: 101, value: 5000000000, accepted: false, utc: "2026-12-30T00:00:00Z" }
+    ], accepted: 1, rejected: 1, round_shares: 0, reset_epoch: 1 }
+    cache_statistics(mut state, snapshot)
+    assert state.statistics.accepted == 1 && state.statistics.rejected == 1 && state.statistics.reset_epoch == 1
+    assert state.blocks.len() == 2
+    let first = std.json.Value.parse(state.blocks[0])?
+    assert field(first, "worker").as_str() == .Some("miner\"\nworker")
+    assert field(first, "reward").as_u64() == .Some(5000000001)
+    assert field(first, "status").as_str() == .Some("accepted")
+    assert field(std.json.Value.parse(state.blocks[1])?, "status").as_str() == .Some("rejected")
+    cache_statistics(mut state, initial)
+    assert state.blocks.is_empty() && state.statistics.accepted == 0
+}
+
+priv fn submit_test_settings(dir: str) -> noncetake.settings.Settings fails { noncetake.settings.Error } {
+    let pairs: Vec<(str, str)> = [("NETWORK", "regtest"), ("BLOCK_SUBMIT_DATA_DIR", dir.clone()),
+        ("DATABASE_PATH", std.path.join(dir, "gateway.db"))]
+    noncetake.settings.from_snapshot(config.Snapshot.from_pairs(move pairs, "submit-test"))?
+}
+
+priv fn submit_test_candidate() -> Candidate {
+    Candidate { hash: "7bda7239134d25e2be0803c7eaf86c59cd0d7ca6afa59d59670dc9871ad043d7",
+        block: BACKGROUND_BLOCK.clone(), worker: BACKGROUND_WORKER.clone(), height: 101, value: 5000000000, connection: 16, request: "7" }
+}
+
+test "test_authorize_when_worker_contains_nul_rejects_before_candidate_storage_contract" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let settings = submit_test_settings("unused")?
+        let state = State { connections: Map.new(), coordinator: noncetake.jobs.Coordinator.new(5000, 1000)?,
+            statistics: noncetake.store.Snapshot { blocks: [], accepted: 0, rejected: 0, round_shares: 0, reset_epoch: 0 } }
+        let candidates = std.sync.Channel.new<Candidate>(1)
+        defer std.sync.Channel.release(move candidates)
+        for valid in [false, true] {
+            let c = Connection { fd: 0, http: false, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(),
+                extranonce: [1], difficulty: 1.0, next_difficulty: 1.0, last_retarget: 0, opened: 0, last_input: 0,
+                jobs: Map.new(), order: [], seen: Set.new(), pending_keys: Map.new() }
+            let worker = if valid { BACKGROUND_WORKER.clone() } else { "${BACKGROUND_WORKER}\u{0}suffix" }
+            on_line(settings, mut state, mut c, 16, "{\"id\":1,\"method\":\"mining.authorize\",\"params\":[${json_string(worker)},\"x\"]}", candidates)
+            let reply = std.json.Value.parse(std.text.from_utf8_slice(c.tx.view_of())?)?
+            assert field(reply, "result").as_bool() == .Some(valid)
+            assert c.worker.is_empty() == !valid
+        }
+    }
+}
+
+test "test_submit_worker_when_statistics_write_fails_retains_candidate_and_emits_retry" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.with_prefix("solo-submit-storage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let settings = submit_test_settings(std.r#test.TempDir.path(temp))?
+        http.ClientStubCtrl.on_post("/", 200, r#"{"id":1,"result":null,"error":null}"#)
+        // An absent, uninitialized statistics database must not lose the durable envelope.
+        let commands = std.sync.Channel.new<Candidate>(1)
+        defer std.sync.Channel.release(move commands)
+        let results = std.sync.Channel.new<Submitted>(4)
+        defer std.sync.Channel.release(move results)
+        let c = submit_test_candidate()
+        assert commands.try_send(c.clone()).is_ok()
+        std.sync.Channel.close(commands)
+        submit_worker(settings, commands, results)
+        assert results.try_recv() is .Ok(.Owned { .. })
+        assert results.try_recv() is .Ok(.Failed { .. })
+        assert results.try_recv().is_err()
+        assert std.sys.Fs.exists(candidate_path(settings, c.hash))?
+        assert !std.sys.Fs.exists(std.path.join(settings.block_submit_data_dir, "${c.hash}.receipt.json"))?
+    }
+}
+
+test "test_submit_worker_when_identical_candidate_replays_keeps_one_block_and_reset" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let temp = std.r#test.TempDir.with_prefix("solo-submit-replay")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let settings = submit_test_settings(std.r#test.TempDir.path(temp))?
+        noncetake.store.initialize(settings.database_path)?
+        http.ClientStubCtrl.on_post("/", 200, r#"{"id":1,"result":null,"error":null}"#)
+        let commands = std.sync.Channel.new<Candidate>(2)
+        defer std.sync.Channel.release(move commands)
+        let results = std.sync.Channel.new<Submitted>(8)
+        defer std.sync.Channel.release(move results)
+        let c = submit_test_candidate()
+        assert commands.try_send(c.clone()).is_ok()
+        assert commands.try_send(c.clone()).is_ok()
+        std.sync.Channel.close(commands)
+        submit_worker(settings, commands, results)
+        for _ in 0..2 {
+            assert results.try_recv() is .Ok(.Owned { .. })
+            let .Ok(.Completed { hash, snapshot }) = results.try_recv() else { assert false; return }
+            assert hash == c.hash && snapshot.accepted == 1 && snapshot.reset_epoch == 1
+        }
+        assert !std.sys.Fs.exists(candidate_path(settings, c.hash))?
+        assert std.sys.Fs.exists(std.path.join(settings.block_submit_data_dir, "${c.hash}.receipt.json"))?
+        assert noncetake.store.snapshot(settings.database_path)?.blocks.len() == 1
+    }
+}

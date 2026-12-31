@@ -1,0 +1,28 @@
+services:
+  noncetake:
+    image: ${NONCETAKE_IMAGE:?Set NONCETAKE_IMAGE to the verified GHCR image digest}
+    restart: unless-stopped
+    init: true
+    network_mode: host
+    stop_grace_period: 45s
+    env_file: ${NONCETAKE_ENV_FILE:-.env}
+    environment:
+      DATABASE_PATH: /app/DB/noncetake.sqlite
+      BLOCK_SUBMIT_DATA_DIR: /app/DB
+    volumes:
+      - noncetake-data:/app/DB
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  noncetake-data:

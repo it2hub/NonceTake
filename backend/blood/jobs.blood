@@ -1,0 +1,177 @@
+namespace noncetake.jobs
+
+@derive(Copy, Eq)
+pub enum Error {
+    Exhausted
+    InvalidConfiguration
+}
+
+@derive(Copy, Eq)
+pub enum Source {
+    Core
+    Fast
+}
+
+/// The block on which a published mining template builds. Hashes use wire order.
+@derive(Copy, Eq)
+pub struct Tip {
+    hash: [u8; 32]
+    height: u32
+}
+
+@derive(Copy, Eq)
+pub struct Publication {
+    generation: u64
+    parent: Tip
+    source: Source
+    clean: bool
+}
+
+/// A request cannot publish after a withdrawal or a newer fast announcement.
+@derive(Copy, Eq)
+pub struct RefreshToken {
+    fence: u64
+    sequence: u64
+}
+
+pub struct Coordinator {
+    priv authoritative: Option<Tip> = .None
+    priv current: Option<Publication> = .None
+    priv fence: u64 = 0
+    priv request_sequence: u64 = 0
+    priv applied_sequence: u64 = 0
+    priv minimum_sequence: u64 = 0
+    priv generation: u64 = 0
+    priv fast_deadline: Option<u64> = .None
+    priv fast_chain: Vec<[u8; 32]> = []
+    priv rejected_fast_parents: Vec<[u8; 32]> = []
+    priv rejected_cursor: u64 = 0
+    priv failure_deadline: Option<u64> = .None
+    priv fast_timeout_ms: u64
+    priv failure_grace_ms: u64
+    priv is_ready: bool = false
+}
+
+pub fn Coordinator.new(fast_timeout_ms: u64, failure_grace_ms: u64) -> Coordinator fails { Error } {
+    if fast_timeout_ms == 0 || failure_grace_ms > 120000 { fail .InvalidConfiguration }
+    Coordinator { fast_timeout_ms, failure_grace_ms }
+}
+
+pub fn Coordinator.ready(c: Coordinator) -> bool { c.is_ready }
+pub fn Coordinator.active(c: Coordinator) -> Option<Publication> { c.current }
+pub fn Coordinator.core_tip(c: Coordinator) -> Option<Tip> { c.authoritative }
+
+/// Begin before chain, genesis and template validation, so failures fence all older validation.
+pub fn Coordinator.begin_refresh(mut c: Coordinator) -> RefreshToken fails { Error } {
+    if c.request_sequence == std.u64.MAX { fail .Exhausted }
+    c.request_sequence += 1
+    RefreshToken { fence: c.fence, sequence: c.request_sequence }
+}
+
+pub fn Coordinator.accept_core(mut c: Coordinator, token: RefreshToken, tip: Tip) -> bool fails { Error } {
+    if token.fence != c.fence || token.sequence < c.minimum_sequence ||
+        token.sequence <= c.applied_sequence { return false }
+    c.applied_sequence = token.sequence
+    c.authoritative = .Some(tip)
+    c.is_ready = true
+    c.failure_deadline = .None
+    if c.current is .Some(active) {
+        if active.source == .Fast && tip.height < active.parent.height { return true }
+    }
+    c.fast_deadline = .None
+    c.fast_chain.clear()
+    let clean = if c.current is .Some(old) { old.parent.hash != tip.hash } else { true }
+    c.publish(tip, .Core, clean)?
+    true
+}
+
+/// Header consensus guards run before this call. Only extend the active parent.
+pub fn Coordinator.accept_fast(mut c: Coordinator, parent_hash: [u8; 32], tip: Tip, now_ms: u64) -> bool fails { Error } {
+    let .Some(active) = c.current else { return false }
+    if !c.is_ready || active.parent.hash != parent_hash ||
+        active.parent.height == std.u32.MAX || tip.height != active.parent.height + 1 { return false }
+    if c.rejected_fast_parents.contains(tip.hash) || c.fast_chain.len() >= 256 { return false }
+    if c.fast_deadline is .Some(deadline) {
+        if now_ms >= deadline { return false }
+    } else {
+        if now_ms > std.u64.MAX - c.fast_timeout_ms { fail .Exhausted }
+        c.fast_deadline = .Some(now_ms + c.fast_timeout_ms)
+    }
+    if c.request_sequence == std.u64.MAX { fail .Exhausted }
+    c.minimum_sequence = c.request_sequence + 1
+    c.fast_chain.push(tip.hash)
+    c.publish(tip, .Fast, true)?
+    true
+}
+
+/// The caller must keep retrying full refreshes after an in-flight result is fenced.
+pub fn Coordinator.transient_failure(mut c: Coordinator, now_ms: u64) fails { Error } {
+    if c.request_sequence == std.u64.MAX { fail .Exhausted }
+    if c.failure_deadline.is_none() && now_ms > std.u64.MAX - c.failure_grace_ms { fail .Exhausted }
+    // Only a request started after the latest failure may restore readiness.
+    c.minimum_sequence = c.request_sequence + 1
+    c.is_ready = false
+    if c.failure_deadline.is_none() {
+        c.failure_deadline = .Some(now_ms + c.failure_grace_ms)
+    }
+    c.expire(now_ms)?
+}
+
+pub fn Coordinator.withdraw(mut c: Coordinator) fails { Error } {
+    if c.fence == std.u64.MAX { fail .Exhausted }
+    c.fence += 1
+    c.current = .None
+    c.authoritative = .None
+    c.fast_deadline = .None
+    c.fast_chain.clear()
+    c.failure_deadline = .None
+    c.is_ready = false
+}
+
+pub fn Coordinator.expire(mut c: Coordinator, now_ms: u64) fails { Error } {
+    if c.failure_deadline is .Some(deadline) {
+        if now_ms >= deadline { c.withdraw()?; return }
+    }
+    if c.fast_deadline is .Some(deadline) {
+        if now_ms >= deadline {
+            for hash in c.fast_chain {
+                if c.rejected_fast_parents.len() < 256 {
+                    c.rejected_fast_parents.push(hash)
+                } else {
+                    c.rejected_fast_parents[c.rejected_cursor] = hash
+                    c.rejected_cursor = (c.rejected_cursor + 1) % 256
+                }
+            }
+            c.fast_chain.clear()
+            c.fast_deadline = .None
+            if c.authoritative is .Some(tip) { c.publish(tip, .Core, true)? }
+        }
+    }
+}
+
+priv fn Coordinator.publish(mut c: Coordinator, tip: Tip, source: Source, clean: bool) fails { Error } {
+    if c.generation == std.u64.MAX { fail .Exhausted }
+    c.generation += 1
+    c.current = .Some(Publication { generation: c.generation, parent: tip, source, clean })
+}
+
+/// Coalesces only notifications which have not started writing to the socket.
+@derive(Copy)
+pub struct NotifySlot {
+    priv pending: Option<Publication> = .None
+}
+
+pub fn NotifySlot.new() -> NotifySlot { NotifySlot {} }
+pub fn NotifySlot.offer(mut slot: NotifySlot, publication: Publication) {
+    let next = publication
+    if slot.pending is .Some(previous) {
+        if previous.generation >= next.generation { return }
+        next.clean = next.clean || previous.clean
+    }
+    slot.pending = .Some(next)
+}
+pub fn NotifySlot.take(mut slot: NotifySlot) -> Option<Publication> {
+    let result = slot.pending
+    slot.pending = .None
+    result
+}
