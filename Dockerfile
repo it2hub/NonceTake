@@ -1,6 +1,6 @@
 FROM debian:trixie-slim AS blood-toolchain
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends ca-certificates clang curl lld libsqlite3-dev nodejs pkg-config python3 \
+    && apt-get install --yes --no-install-recommends ca-certificates clang curl git lld libsqlite3-dev nodejs pkg-config python3 \
     && rm -rf /var/lib/apt/lists/*
 ARG BLOOD_VERSION=0.0.28
 ARG BLOOD_ARCHIVE_SHA256=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
